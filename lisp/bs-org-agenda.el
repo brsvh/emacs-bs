@@ -1,0 +1,1737 @@
+;;; bs-org-agenda.el --- Org Agenda grid layout and GTD helpers  -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026 Bingshan Chang
+
+;; Author: Bingshan Chang <chang@bingshan.org>
+;; Keywords: outlines, calendar
+;; Version: 0.1.0
+
+;; This file is not part of GNU Emacs.
+
+;; This file is free software: you can redistribute it and/or modify
+;; it under the terms of the GNU General Public License as published
+;; by the Free Software Foundation, either version 3 of the License,
+;; or (at your option) any later version.
+
+;; This file is distributed in the hope that it will be useful, but
+;; WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+;; General Public License for more details.
+
+;; You should have received a copy of the GNU General Public License
+;; along with this file.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Pixel-aligned five-column grid layout, dual right rails, bold NOW
+;; time marker, second-line borderless habit ribbons, vertical
+;; breathing room, bottom side-window sizing, and span-aware GTD skip
+;; predicates for `org-agenda'.
+
+;;; Code:
+
+(require 'calendar)
+(require 'org)
+(require 'org-agenda)
+(require 'org-habit)
+(require 'seq)
+(require 'subr-x)
+
+(defgroup bs-org-agenda nil
+  "Personal Org Agenda grid layout and GTD helpers."
+  :group 'org-agenda
+  :prefix "bs-org-agenda-")
+
+(defcustom bs-org-agenda-prefix-cols 14
+  "Maximum width in character columns for the left prefix column."
+  :type 'natnum
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-column-gap 1.5
+  "Uniform horizontal gap in character widths between agenda columns."
+  :type 'number
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-margin-cols 2
+  "Left and right outer margin in columns for agenda buffers."
+  :type 'natnum
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-line-spacing 0.18
+  "Buffer-local `line-spacing' applied to `*Org Agenda*' buffers."
+  :type '(choice (const :tag "Default" nil)
+                 number)
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-max-window-height-ratio 0.6
+  "Maximum fraction of frame pixel height for the agenda side window."
+  :type 'number
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-min-window-lines 10
+  "Minimum height in lines for the agenda bottom side window."
+  :type 'natnum
+  :group 'bs-org-agenda)
+
+(defconst bs-org-agenda-day-prefix
+  "  %(bs-org-agenda-prefix-context)\u200b%?-12t% s\u200c "
+  "Prefix format for agenda timeline rows.
+The trailing ASCII space after U+200C lets `org-modern-agenda'
+recognize TODO keywords before the alignment pass folds it.")
+
+(defconst bs-org-agenda-gtd-prefix
+  (concat "  %(bs-org-agenda-prefix-context)\u200b"
+          "%(bs-org-agenda-gtd-slot)\u200c ")
+  "Prefix format for GTD list rows.
+The trailing ASCII space after U+200C lets `org-modern-agenda'
+recognize TODO keywords before the alignment pass folds it.")
+
+(defface bs-org-agenda-habit-done
+  '((((background dark))
+     :background "#2f6f3e" :box nil :height 0.78)
+    (t
+     :background "#8adf80" :box nil :height 0.78))
+  "Face for completed cells in the second-line habit ribbon."
+  :group 'bs-org-agenda)
+
+(defface bs-org-agenda-habit-missed
+  '((((background dark))
+     :background "#6e2b2b" :box nil :height 0.78)
+    (t
+     :background "#ffcfbf" :box nil :height 0.78))
+  "Face for missed or overdue cells in the second-line habit ribbon."
+  :group 'bs-org-agenda)
+
+(defface bs-org-agenda-habit-today
+  '((((background dark))
+     :background "#2b4f8c" :box nil :height 0.78)
+    (t
+     :background "#bfc9ff" :box nil :height 0.78))
+  "Face for the current-day cell in the second-line habit ribbon."
+  :group 'bs-org-agenda)
+
+(defface bs-org-agenda-habit-idle
+  '((((background dark))
+     :background "#262626" :box nil :height 0.78)
+    (t
+     :background "#f2f2f2" :box nil :height 0.78))
+  "Face for not-due cells in the second-line habit ribbon."
+  :group 'bs-org-agenda)
+
+(defface bs-org-agenda-habit-future
+  '((((background dark))
+     :background "#383838" :box nil :height 0.78)
+    (t
+     :background "#e0e0e0" :box nil :height 0.78))
+  "Face for upcoming cells in the second-line habit ribbon."
+  :group 'bs-org-agenda)
+
+(defvar-local bs-org-agenda--last-measured nil
+  "Cached column pixel metrics from the last full agenda finalize.")
+
+;;;###autoload
+(defun bs-org-agenda-fit-bottom-window (window)
+  "Fit agenda side WINDOW to buffer height within the ratio cap."
+  (let* ((frame (window-frame window))
+         (max-px
+          (floor (* bs-org-agenda-max-window-height-ratio
+                    (frame-pixel-height frame))))
+         (lh (max 1
+                  (if window-resize-pixelwise
+                      (window-default-line-height window)
+                    (frame-char-height frame))))
+         (max-lines
+          (max bs-org-agenda-min-window-lines (/ max-px lh))))
+    (with-current-buffer (window-buffer window)
+      (save-restriction
+        (widen)
+        (fit-window-to-buffer
+         window max-lines bs-org-agenda-min-window-lines)))))
+
+(defun bs-org-agenda--unfiltered-copy (str)
+  "Return STR with `org-filtered' invisibility stripped for width.
+When `org-link-descriptive' is non-nil, restore `org-link'
+invisibility on Org bracket-link syntax hidden by filtering."
+  (if (text-property-any
+       0 (length str) 'invisible 'org-filtered str)
+      (let ((copy (copy-sequence str))
+            (pos 0)
+            (len (length str)))
+        (while (< pos len)
+          (let ((next (or (next-single-property-change
+                           pos 'invisible copy)
+                          len)))
+            (when (eq (get-text-property pos 'invisible copy)
+                      'org-filtered)
+              (remove-text-properties
+               pos next '(invisible nil) copy))
+            (setq pos next)))
+        (when (and (bound-and-true-p org-link-descriptive)
+                   (boundp 'org-link-bracket-re))
+          (let ((mpos 0))
+            (while (string-match org-link-bracket-re copy mpos)
+              (let ((mb (match-beginning 0))
+                    (me (match-end 0))
+                    (t-beg (match-beginning 1))
+                    (t-end (match-end 1))
+                    (d-beg (match-beginning 2))
+                    (d-end (match-end 2)))
+                (if d-beg
+                    (progn
+                      (put-text-property
+                       mb d-beg 'invisible 'org-link copy)
+                      (put-text-property
+                       d-end me 'invisible 'org-link copy))
+                  (put-text-property
+                   mb t-beg 'invisible 'org-link copy)
+                  (put-text-property
+                   t-end me 'invisible 'org-link copy))
+                (setq mpos me)))))
+        copy)
+    str))
+
+(defun bs-org-agenda--string-pixel-width (str)
+  "Return pixel width of STR ignoring `org-filtered' invisibility."
+  (string-pixel-width (bs-org-agenda--unfiltered-copy str)))
+
+(defun bs-org-agenda--trim-right-pos (str end min-len)
+  "Return index <= END trimmed of trailing spaces down to MIN-LEN.
+STR is the string being scanned."
+  (while (and (> end min-len)
+              (memq (aref str (1- end)) '(?\s ?\t)))
+    (setq end (1- end)))
+  end)
+
+(defun bs-org-agenda--trim-right-to (str min-len)
+  "Trim trailing spaces and tabs from STR down to at least MIN-LEN."
+  (substring str 0 (bs-org-agenda--trim-right-pos
+                    str (length str) min-len)))
+
+(defun bs-org-agenda--truncate-link-at (str lo ell)
+  "Truncate STR at LO with ELL, keeping split Org links verbatim.
+Hides the truncated tail with a `display' property so `org-open'
+and `org-agenda-open-link' continue to match the source entry.
+Return nil if LO does not split an active descriptive Org link."
+  (when (and (bound-and-true-p org-link-descriptive)
+             (boundp 'org-link-bracket-re))
+    (let ((pos 0)
+          (result nil))
+      (while (and (not result)
+                  (< pos lo)
+                  (string-match org-link-bracket-re str pos))
+        (let* ((mb (match-beginning 0))
+               (me (match-end 0))
+               (vis-beg (or (match-beginning 2) (match-beginning 1)))
+               (vis-end (or (match-end 2) (match-end 1))))
+          (if (and (< mb lo) (< lo me)
+                   (memq (get-text-property mb 'invisible str)
+                         '(org-link org-filtered)))
+              (setq result
+                    (cond
+                     ((<= lo vis-beg)
+                      (concat
+                       (bs-org-agenda--trim-right-to
+                        (substring str 0 mb) 0)
+                       ell))
+                     ((>= lo vis-end)
+                      (concat (substring str 0 me) ell))
+                     (t
+                      (let ((cut (bs-org-agenda--trim-right-pos
+                                  str lo vis-beg)))
+                        (if (= cut vis-beg)
+                            (concat
+                             (bs-org-agenda--trim-right-to
+                              (substring str 0 mb) 0)
+                             ell)
+                          (concat
+                           (substring str 0 cut)
+                           (propertize
+                            (substring str cut vis-end)
+                            'display ell)
+                           (substring str vis-end me)))))))
+            (setq pos me))))
+      result)))
+
+(defun bs-org-agenda--truncate-to-px (str max-px)
+  "Truncate propertized STR with `…' so its pixel width <= MAX-PX."
+  (let ((meas (bs-org-agenda--unfiltered-copy str)))
+    (if (<= (string-pixel-width meas) max-px)
+        str
+      (let* ((ell (propertize "…" 'face 'shadow))
+             (budget (max 0 (- max-px (string-pixel-width ell))))
+             (lo 0)
+             (hi (length str)))
+        (while (< lo hi)
+          (let ((mid (/ (+ lo hi 1) 2)))
+            (if (<= (string-pixel-width (substring meas 0 mid))
+                    budget)
+                (setq lo mid)
+              (setq hi (1- mid)))))
+        (or (bs-org-agenda--truncate-link-at str lo ell)
+            (concat
+             (bs-org-agenda--trim-right-to (substring str 0 lo) 0)
+             ell))))))
+
+(defun bs-org-agenda--prefix-max-px ()
+  "Return the maximum prefix width in pixels for the selected frame."
+  (* bs-org-agenda-prefix-cols
+     (max 1 (frame-char-width (selected-frame)))))
+
+;;;###autoload
+(defun bs-org-agenda-prefix-context ()
+  "Return pixel-bounded project, area, or category prefix label."
+  (if (not (derived-mode-p 'org-mode))
+      ""
+    (let* ((project (org-entry-get (point) "ORG_GTD_PROJECT"))
+           (cat (org-get-category (point)))
+           (label (cond
+                   ((and project (not (string-empty-p project)))
+                    project)
+                   ((and cat (not (string-empty-p cat)))
+                    cat)
+                   (t "—"))))
+      (propertize
+       (bs-org-agenda--truncate-to-px
+        (string-trim label) (bs-org-agenda--prefix-max-px))
+       'face 'shadow
+       'bs-org-agenda-face 'shadow))))
+
+;;;###autoload
+(defun bs-org-agenda-day-slot ()
+  "Return a uniform slot label for untimed agenda timeline rows."
+  (if (not (derived-mode-p 'org-mode))
+      ""
+    (let ((gtd (org-entry-get (point) "ORG_GTD")))
+      (cond
+       ((equal (org-entry-get (point) "STYLE") "habit")
+        (propertize "Habit" 'face 'shadow))
+       ((equal gtd "Delegated")
+        (propertize "Delegated" 'face 'shadow))
+       ((equal gtd "Tickler")
+        (propertize "Tickler" 'face 'shadow))
+       ((org-entry-get (point) "DEADLINE")
+        "")
+       (t
+        (propertize "All day" 'face 'shadow))))))
+
+;;;###autoload
+(defun bs-org-agenda-gtd-slot ()
+  "Return compact due or effort label for GTD list rows."
+  (if (not (derived-mode-p 'org-mode))
+      ""
+    (let* ((gtd-ts (org-entry-get (point) "ORG_GTD_TIMESTAMP"))
+           (effort (org-entry-get (point) "Effort"))
+           (today (org-today)))
+      (cond
+       ((and gtd-ts
+             (string-match
+              "<\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)"
+              gtd-ts))
+        (let ((diff
+               (- (org-time-string-to-absolute
+                   (match-string 1 gtd-ts))
+                  today)))
+          (cond
+           ((< diff 0)
+            (propertize (format "Over %dd" (- diff))
+                        'face 'org-warning
+                        'bs-org-agenda-face 'org-warning))
+           ((= diff 0)
+            (propertize "Today"
+                        'face 'shadow
+                        'bs-org-agenda-face 'shadow))
+           (t
+            (propertize (format "In %dd" diff)
+                        'face 'shadow
+                        'bs-org-agenda-face 'shadow)))))
+       ((and effort (not (string-empty-p effort)))
+        (propertize effort
+                    'face 'shadow
+                    'bs-org-agenda-face 'shadow))
+       (t "")))))
+
+(defun bs-org-agenda--inline-meta ()
+  "Return right-rail delegate or location metadata for current entry."
+  (when (derived-mode-p 'org-mode)
+    (let* ((who (org-entry-get (point) "DELEGATED_TO"))
+           (loc (org-entry-get (point) "LOCATION"))
+           (raw (cond
+                 ((and who (not (string-empty-p who)))
+                  (format "→ %s" (string-trim who)))
+                 ((and loc (not (string-empty-p loc)))
+                  (format "@ %s" (string-trim loc)))))
+           (str (when raw
+                  (propertize raw
+                              'face 'shadow
+                              'bs-org-agenda-aux t))))
+      (if (and str (string-suffix-p ":" raw))
+          ;; Prevent `org-agenda-align-tags' and `org-modern-agenda'
+          ;; from matching trailing `:token:' inside metadata.
+          (concat str
+                  (propertize "\u2060"
+                              'display ""
+                              'face 'shadow
+                              'bs-org-agenda-aux t))
+        str))))
+
+;;;###autoload
+(defun bs-org-agenda-format-date (date)
+  "Format DATE as `  Weekday, DD Mon YYYY  ·  Today  ·  WNN'."
+  (let* ((day-num (calendar-absolute-from-gregorian date))
+         (today-p (= day-num (org-today)))
+         (dow (calendar-day-of-week date))
+         (time (encode-time (list 0 0 12
+                                  (nth 1 date)
+                                  (nth 0 date)
+                                  (nth 2 date)
+                                  nil -1 nil)))
+         (base (format-time-string "  %A, %d %b %Y" time))
+         (week-tag (when (or (= dow 1) today-p)
+                     (format-time-string "W%V" time)))
+         (suffix (cond
+                  ((and today-p week-tag)
+                   (format "  ·  Today  ·  %s" week-tag))
+                  (today-p "  ·  Today")
+                  (week-tag (format "  ·  %s" week-tag))
+                  (t ""))))
+    (concat base
+            (if (string-empty-p suffix)
+                ""
+              (propertize suffix
+                          'face 'shadow
+                          'bs-org-agenda-face 'shadow)))))
+
+(defun bs-org-agenda--habit-face-p (face)
+  "Return non-nil if FACE contains an `org-habit-*' face."
+  (or (and (symbolp face)
+           (string-prefix-p "org-habit-" (symbol-name face)))
+      (and (listp face)
+           (seq-some
+            (lambda (item)
+              (and (symbolp item)
+                   (string-prefix-p "org-habit-"
+                                    (symbol-name item))))
+            face))))
+
+(defun bs-org-agenda--line-has-face-p (bol eol target-face)
+  "Return non-nil if any character in [BOL, EOL) has TARGET-FACE."
+  (let ((pos bol)
+        (found nil))
+    (while (and (< pos eol) (not found))
+      (let ((face (get-text-property pos 'face)))
+        (when (or (eq face target-face)
+                  (and (listp face) (memq target-face face)))
+          (setq found t)))
+      (setq pos (1+ pos)))
+    found))
+
+(defun bs-org-agenda--find-tag-span (min-pos eol)
+  "Return (GAP-BEG TAG-BEG TAG-END) for tags in [MIN-POS, EOL).
+Stop scanning backward before `org-habit-*' space cells.  Return nil
+when `org-agenda-remove-tags' is t."
+  (unless (eq org-agenda-remove-tags t)
+    (save-excursion
+      (goto-char eol)
+      (when (re-search-backward
+             (concat "[ \t]\\(:\\(?:" org-tag-re "::?\\)+\\)[ \t]*$")
+             min-pos t)
+        (let ((tag-beg (match-beginning 1))
+              (tag-end (match-end 1)))
+          (unless (get-text-property tag-beg 'bs-org-agenda-aux)
+            (goto-char tag-beg)
+            (while (and (> (point) min-pos)
+                        (memq (char-before) '(?\s ?\t))
+                        (not (bs-org-agenda--habit-face-p
+                              (get-text-property
+                               (1- (point)) 'face))))
+              (backward-char 1))
+            (list (point) tag-beg tag-end)))))))
+
+(defun bs-org-agenda--normalize-tag-colons (tag-beg tag-end)
+  "Hide leading and trailing colons in [TAG-BEG, TAG-END) tag spans."
+  (when (and tag-beg tag-end (> tag-end tag-beg))
+    (let ((lb tag-beg)
+          (rb tag-end))
+      (while (and (< lb tag-end) (eq (char-after lb) ?:))
+        (setq lb (1+ lb)))
+      (while (and (> rb lb) (eq (char-before rb) ?:))
+        (setq rb (1- rb)))
+      (when (> lb tag-beg)
+        (put-text-property tag-beg lb 'display ""))
+      (when (< rb tag-end)
+        (put-text-property rb tag-end 'display "")))))
+
+(defconst bs-org-agenda--priority-re
+  "\\(\\[#\\(?:[A-Z]\\|[0-9]+\\)\\]\\)\\(?: \\|$\\)"
+  "Regexp matching an Org priority cookie at point or end of line.")
+
+(defun bs-org-agenda--normalize-slot (slot-raw)
+  "Trim SLOT-RAW and collapse runs of spaces preserving properties."
+  (replace-regexp-in-string
+   " \\( +\\)" "" (string-trim slot-raw) nil nil 1))
+
+(defun bs-org-agenda--measure-columns ()
+  "Measure widest normalized slot, tag, TODO, and priority widths."
+  (let ((max-slot-px 0)
+        (max-tag-px 0)
+        (max-todo-px 0)
+        (max-pri-px 0))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let ((bol (line-beginning-position))
+              (eol (line-end-position)))
+          (when (and (get-text-property bol 'org-marker)
+                     (progn
+                       (goto-char bol)
+                       (search-forward "\u200b" eol t)))
+            (let ((b-end (point)))
+              (when (search-forward "\u200c" eol t)
+                (let* ((c-beg (match-beginning 0))
+                       (c-end (point))
+                       (slot-raw (buffer-substring b-end c-beg))
+                       (slot-trimmed
+                        (bs-org-agenda--normalize-slot slot-raw)))
+                  (setq max-slot-px
+                        (max max-slot-px
+                             (bs-org-agenda--string-pixel-width
+                              slot-trimmed)))
+                  (when-let* ((span (bs-org-agenda--find-tag-span
+                                     bol eol)))
+                    (let ((tb (nth 1 span))
+                          (te (nth 2 span)))
+                      (bs-org-agenda--normalize-tag-colons tb te)
+                      (setq max-tag-px
+                            (max max-tag-px
+                                 (bs-org-agenda--string-pixel-width
+                                  (buffer-substring tb te))))))
+                  (goto-char c-end)
+                  (let ((case-fold-search nil)
+                        (todo-re
+                         (get-text-property bol 'org-todo-regexp)))
+                    (cond
+                     ((and todo-re
+                           (looking-at
+                            (concat
+                             " \\(" todo-re "\\)\\(?: \\|$\\)")))
+                      (setq max-todo-px
+                            (max max-todo-px
+                                 (bs-org-agenda--string-pixel-width
+                                  (buffer-substring
+                                   (match-beginning 1)
+                                   (match-end 1)))))
+                      (goto-char (match-end 0))
+                      (when (looking-at bs-org-agenda--priority-re)
+                        (setq max-pri-px
+                              (max max-pri-px
+                                   (bs-org-agenda--string-pixel-width
+                                    (buffer-substring
+                                     (match-beginning 1)
+                                     (match-end 1)))))))
+                     ((looking-at
+                       (concat " " bs-org-agenda--priority-re))
+                      (setq max-pri-px
+                            (max max-pri-px
+                                 (bs-org-agenda--string-pixel-width
+                                  (buffer-substring
+                                   (match-beginning 1)
+                                   (match-end 1)))))))))))))
+        (forward-line 1)))
+    (list :max-slot-px max-slot-px
+          :max-tag-px max-tag-px
+          :max-todo-px max-todo-px
+          :max-pri-px max-pri-px)))
+
+(defun bs-org-agenda--compute-layout (win)
+  "Compute pixel-aligned column x-offsets for agenda window WIN."
+  (let* ((cw (max 1 (frame-char-width (window-frame win))))
+         (win-px (window-body-width win t))
+         (margin-px (* bs-org-agenda-margin-cols cw))
+         (gap-px (max 1 (round (* bs-org-agenda-column-gap cw))))
+         (prefix-px (* bs-org-agenda-prefix-cols cw))
+         (default-slot-px (string-pixel-width "01:30-02:15"))
+         (already-finalized
+          (and (> (point-max) (point-min))
+               (text-property-any (point-min) (point-max)
+                                  'bs-org-agenda-breathing-room t)))
+         (current-measured (bs-org-agenda--measure-columns))
+         (measured
+          (if (and (or (buffer-narrowed-p) already-finalized)
+                   bs-org-agenda--last-measured)
+              (list :max-slot-px
+                    (max (or (plist-get current-measured :max-slot-px)
+                             0)
+                         (or (plist-get bs-org-agenda--last-measured
+                                        :max-slot-px)
+                             0))
+                    :max-tag-px
+                    (max (plist-get current-measured :max-tag-px)
+                         (plist-get bs-org-agenda--last-measured
+                                    :max-tag-px))
+                    :max-todo-px
+                    (max (plist-get current-measured :max-todo-px)
+                         (plist-get bs-org-agenda--last-measured
+                                    :max-todo-px))
+                    :max-pri-px
+                    (max (plist-get current-measured :max-pri-px)
+                         (plist-get bs-org-agenda--last-measured
+                                    :max-pri-px)))
+            (unless (or (buffer-narrowed-p) already-finalized)
+              (setq-local bs-org-agenda--last-measured
+                          current-measured))
+            current-measured))
+         (slot-px
+          (max default-slot-px
+               (or (plist-get measured :max-slot-px) 0)))
+         (default-todo-px
+          (if (and (facep 'org-modern-todo) (facep 'org-modern-label))
+              (string-pixel-width
+               (propertize " NEXT "
+                           'face '(org-modern-todo org-modern-label)))
+            (string-pixel-width "NEXT")))
+         (default-pri-px
+          (if (and (facep 'org-modern-priority)
+                   (facep 'org-modern-label))
+              (string-pixel-width
+               (propertize " #A "
+                           'face
+                           '(org-modern-priority org-modern-label)))
+            (string-pixel-width "[#A]")))
+         (todo-px
+          (max default-todo-px (plist-get measured :max-todo-px)))
+         (pri-px
+          (max default-pri-px (plist-get measured :max-pri-px)))
+         (max-tag-px (plist-get measured :max-tag-px))
+         (slot-min-x (+ margin-px prefix-px gap-px))
+         (slot-right-x (+ slot-min-x slot-px))
+         (todo-x (+ slot-right-x gap-px))
+         (pri-x (+ todo-x todo-px gap-px))
+         (title-x (+ pri-x pri-px gap-px))
+         (right-edge-x (- win-px margin-px))
+         (meta-right-x (if (> max-tag-px 0)
+                           (- right-edge-x max-tag-px gap-px)
+                         right-edge-x)))
+    (list :cw cw
+          :win-px win-px
+          :margin-px margin-px
+          :gap-px gap-px
+          :slot-min-x slot-min-x
+          :slot-right-x slot-right-x
+          :todo-x todo-x
+          :pri-x pri-x
+          :title-x title-x
+          :right-edge-x right-edge-x
+          :meta-right-x meta-right-x)))
+
+(defun bs-org-agenda--habit-face-kind (face)
+  "Classify `org-habit' cell FACE into a semantic status symbol."
+  (let ((names (mapcar (lambda (item)
+                         (if (symbolp item)
+                             (symbol-name item)
+                           ""))
+                       (if (listp face) face (list face)))))
+    (cond
+     ((seq-some (lambda (name) (string-match-p "overdue" name)) names)
+      'overdue)
+     ((seq-some (lambda (name) (string-match-p "alert" name)) names)
+      'alert)
+     ((seq-some (lambda (name) (string-match-p "future" name)) names)
+      'future)
+     (t 'other))))
+
+(defun bs-org-agenda--habit-cell-date (str idx)
+  "Extract ISO date `YYYY-MM-DD' from `help-echo' at IDX in STR."
+  (let ((tip (get-text-property idx 'help-echo str)))
+    (when (and (stringp tip)
+               (string-match
+                "\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)" tip))
+      (match-string 1 tip))))
+
+(defun bs-org-agenda--format-habit-tiles (habit-str)
+  "Convert raw `org-habit' HABIT-STR to a borderless color ribbon."
+  (let ((done-ch org-habit-completed-glyph)
+        (today-ch org-habit-today-glyph)
+        (today-str
+         (format-time-string
+          "%Y-%m-%d"
+          (time-subtract nil (* 3600 org-extend-today-until))))
+        (cells nil)
+        (today-idx nil)
+        (echo-today-idx nil)
+        (cell-idx 0)
+        (len (length habit-str)))
+    (dotimes (idx len)
+      (let ((face (get-text-property idx 'face habit-str)))
+        (when (bs-org-agenda--habit-face-p face)
+          (let ((ch (aref habit-str idx))
+                (cdate
+                 (bs-org-agenda--habit-cell-date habit-str idx)))
+            (when (and (null today-idx) (eq ch today-ch))
+              (setq today-idx cell-idx))
+            (when (and (null echo-today-idx)
+                       (eq ch done-ch)
+                       cdate
+                       (string= cdate today-str))
+              (setq echo-today-idx cell-idx))
+            (push (list cell-idx ch face cdate) cells)
+            (setq cell-idx (1+ cell-idx))))))
+    (when (null today-idx)
+      (setq today-idx
+            (or echo-today-idx
+                (when (= cell-idx
+                         (+ org-habit-preceding-days
+                            org-habit-following-days))
+                  org-habit-preceding-days))))
+    (let ((tiles nil))
+      (dolist (cell (nreverse cells))
+        (let* ((cidx (nth 0 cell))
+               (ch (nth 1 cell))
+               (face (nth 2 cell))
+               (cdate (nth 3 cell))
+               (kind (bs-org-agenda--habit-face-kind face))
+               (is-done (eq ch done-ch))
+               (is-today (eq ch today-ch))
+               (is-future
+                (cond
+                 (today-idx (> cidx today-idx))
+                 (cdate (string> cdate today-str))
+                 (t (eq kind 'future))))
+               (tile-face
+                (cond
+                 (is-done 'bs-org-agenda-habit-done)
+                 (is-today 'bs-org-agenda-habit-today)
+                 (is-future 'bs-org-agenda-habit-future)
+                 ((memq kind '(overdue alert))
+                  'bs-org-agenda-habit-missed)
+                 (t 'bs-org-agenda-habit-idle)))
+               (tip (cond
+                     (is-done "Completed")
+                     (is-today "Today")
+                     (is-future "Upcoming")
+                     ((memq kind '(overdue alert)) "Missed")
+                     (t "Not due"))))
+          (push (propertize "  " 'face tile-face 'help-echo tip)
+                tiles)))
+      (apply #'concat (nreverse tiles)))))
+
+(defconst bs-org-agenda--redo-properties
+  '(org-redo-cmd
+    org-series-redo-cmd
+    org-series-cmd
+    org-last-args
+    org-lprops
+    org-agenda-type
+    day
+    org-day-cnt)
+  "Text properties read by `org-agenda-redo' at point.")
+
+(defconst bs-org-agenda--visual-properties
+  '(face
+    font-lock-face
+    display
+    help-echo
+    invisible
+    org-habit-p
+    bs-org-agenda-aligned
+    bs-org-agenda-face
+    bs-org-agenda-habit-p
+    bs-org-agenda-habit-ribbon)
+  "Visual properties preserved when restoring line metadata.")
+
+(defun bs-org-agenda--build-habit-graph (marker)
+  "Build a fresh `org-habit' consistency graph string for MARKER."
+  (let ((buf (marker-buffer marker)))
+    (when (and buf
+               (buffer-live-p buf)
+               (fboundp 'org-habit-parse-todo))
+      (with-current-buffer buf
+        (save-excursion
+          (save-restriction
+            (widen)
+            (goto-char marker)
+            (when (and (derived-mode-p 'org-mode)
+                       (org-is-habit-p))
+              (when-let* ((habit (ignore-errors
+                                   (org-habit-parse-todo))))
+                (let* ((now-time
+                        (time-subtract
+                         nil (* 3600 org-extend-today-until)))
+                       (now-dec (decode-time now-time))
+                       (noon
+                        (encode-time
+                         (list 0 0 12
+                               (decoded-time-day now-dec)
+                               (decoded-time-month now-dec)
+                               (decoded-time-year now-dec)
+                               nil -1 nil))))
+                  (org-habit-build-graph
+                   habit
+                   (time-subtract
+                    noon (days-to-time org-habit-preceding-days))
+                   noon
+                   (time-add
+                    noon
+                    (days-to-time org-habit-following-days))))))))))))
+
+(defun bs-org-agenda--hide-habit-ribbon (type)
+  "Hide an adjacent second-line habit ribbon with filter TYPE."
+  (save-excursion
+    (let ((eol (line-end-position)))
+      (when (< (1+ eol) (point-max))
+        (let ((next-bol (1+ eol)))
+          (when (get-text-property
+                 next-bol 'bs-org-agenda-habit-ribbon)
+            (goto-char next-bol)
+            (let ((inhibit-read-only t))
+              (add-text-properties
+               eol (line-end-position)
+               (list 'invisible 'org-filtered
+                     'org-filter-type type)))))))))
+
+(defun bs-org-agenda--prune-buffer-ribbons ()
+  "Delete orphaned habit ribbon lines in the current agenda buffer."
+  (let ((inhibit-read-only t))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char (point-min))
+        (while (not (eobp))
+          (let ((bol (line-beginning-position))
+                (eol (line-end-position))
+                (deleted nil))
+            (when (get-text-property bol 'bs-org-agenda-habit-ribbon)
+              (let ((prev-bol
+                     (when (> bol (point-min))
+                       (save-excursion
+                         (forward-line -1)
+                         (line-beginning-position)))))
+                (unless (and prev-bol
+                             (get-text-property
+                              prev-bol 'bs-org-agenda-habit-p))
+                  (if (> bol (point-min))
+                      (delete-region (1- bol) eol)
+                    (delete-region bol (min (1+ eol) (point-max)))
+                    (setq deleted t)))))
+            (unless deleted
+              (forward-line 1))))))))
+
+(defun bs-org-agenda--prune-orphan-habit-ribbons (&rest _args)
+  "Remove orphaned habit ribbons from all live agenda buffers."
+  (dolist (buf (buffer-list))
+    (when (buffer-live-p buf)
+      (with-current-buffer buf
+        (when (derived-mode-p 'org-agenda-mode)
+          (save-restriction
+            (widen)
+            (when (text-property-any
+                   (point-min) (point-max)
+                   'bs-org-agenda-habit-ribbon t)
+              (bs-org-agenda--prune-buffer-ribbons))))))))
+
+(defun bs-org-agenda--sync-habit-ribbon-visibility ()
+  "Prune orphaned ribbons and sync remaining ribbons with items."
+  (bs-org-agenda--prune-buffer-ribbons)
+  (save-excursion
+    (goto-char (point-min))
+    (while (not (eobp))
+      (let ((bol (line-beginning-position)))
+        (when (and (> bol (point-min))
+                   (get-text-property
+                    bol 'bs-org-agenda-habit-ribbon))
+          (let* ((eol (line-end-position))
+                 (prev-bol (save-excursion
+                             (forward-line -1)
+                             (line-beginning-position)))
+                 (filtered-p
+                  (eq (get-text-property prev-bol 'invisible)
+                      'org-filtered))
+                 (filter-type
+                  (get-text-property prev-bol 'org-filter-type)))
+            (if filtered-p
+                (add-text-properties
+                 (1- bol) eol
+                 (list 'invisible 'org-filtered
+                       'org-filter-type filter-type))
+              (when (eq (get-text-property bol 'invisible)
+                        'org-filtered)
+                (remove-text-properties
+                 (1- bol) eol
+                 '(invisible nil org-filter-type nil)))))))
+      (forward-line 1))))
+
+(defun bs-org-agenda--extract-props (props &optional keys)
+  "Filter plist PROPS for restoring rewritten agenda text.
+When KEYS is non-nil, keep only KEYS.  Otherwise keep all properties
+except `bs-org-agenda--visual-properties'."
+  (let (result)
+    (while props
+      (let ((key (pop props))
+            (val (pop props)))
+        (when (if keys
+                  (memq key keys)
+                (not (memq key bs-org-agenda--visual-properties)))
+          (push val result)
+          (push key result))))
+    result))
+
+(defun bs-org-agenda--align-current-time-line (bol eol layout)
+  "Render the current time NOW bar across [BOL, EOL) using LAYOUT."
+  (let ((left-x (plist-get layout :margin-px))
+        (slot-right-px (plist-get layout :slot-right-x))
+        (title-x-px (plist-get layout :title-x))
+        (right-edge-x (plist-get layout :right-edge-x)))
+    (goto-char bol)
+    (when (search-forward "\u200b" eol t)
+      (let ((b-end (match-end 0)))
+        (when (search-forward "\u200c" eol t)
+          (let* ((c-beg (match-beginning 0))
+                 (time-str
+                  (string-trim
+                   (buffer-substring-no-properties b-end c-beg)))
+                 (face '(:inherit org-agenda-current-time
+                                  :weight bold))
+                 (dash-char ?━)
+                 (dash (propertize (char-to-string dash-char)
+                                   'face face))
+                 (dash-px (max 1 (string-pixel-width dash)))
+                 (time-part (propertize (concat " " time-str)
+                                        'face face))
+                 (time-px (string-pixel-width time-part))
+                 (left-budget
+                  (max 0 (- slot-right-px left-x time-px)))
+                 (left-dashes
+                  (make-string (max 1 (/ left-budget dash-px))
+                               dash-char))
+                 (now-label (propertize "NOW" 'face face))
+                 (now-px (string-pixel-width now-label))
+                 (sp-px
+                  (string-pixel-width (propertize " " 'face face)))
+                 (mid-budget
+                  (max 0 (- title-x-px slot-right-px (* 2 sp-px))))
+                 (mid-dashes
+                  (make-string (max 1 (/ mid-budget dash-px))
+                               dash-char))
+                 (right-start-x (+ title-x-px now-px sp-px))
+                 (right-budget (max 0 (- right-edge-x right-start-x)))
+                 (right-dashes
+                  (make-string (max 1 (/ right-budget dash-px))
+                               dash-char))
+                 (time-start-x
+                  (max left-x
+                       (- slot-right-px
+                          (string-pixel-width
+                           (propertize time-str 'face face)))))
+                 (props (bs-org-agenda--extract-props
+                         (text-properties-at bol))))
+            (delete-region bol eol)
+            (goto-char bol)
+            (insert "  "
+                    (propertize left-dashes 'face face)
+                    (propertize " " 'display
+                                `(space :align-to (,time-start-x)))
+                    (propertize time-str 'face face)
+                    (propertize " " 'face face)
+                    (propertize mid-dashes 'face face)
+                    (propertize " " 'display
+                                `(space :align-to (,title-x-px)))
+                    now-label
+                    (propertize " " 'face face)
+                    (propertize right-dashes 'face face))
+            (when props
+              (add-text-properties
+               bol (line-end-position) props))))))))
+
+(defun bs-org-agenda--align-grid-line (bol eol layout)
+  "Align an ordinary hourly `org-time-grid' line in [BOL, EOL).
+LAYOUT provides the pixel column offsets."
+  (let ((slot-min-px (plist-get layout :slot-min-x))
+        (slot-right-px (plist-get layout :slot-right-x))
+        (title-x-px (plist-get layout :title-x))
+        (props (bs-org-agenda--extract-props
+                (text-properties-at bol))))
+    (goto-char bol)
+    (when (search-forward "\u200b" eol t)
+      (let ((b-beg (match-beginning 0))
+            (b-end (match-end 0)))
+        (unless (get-text-property b-beg 'bs-org-agenda-aligned)
+          (when (search-forward "\u200c" eol t)
+            (let* ((c-beg (match-beginning 0))
+                   (c-end (match-end 0))
+                   (time-str
+                    (string-trim
+                     (buffer-substring-no-properties b-end c-beg)))
+                   (t-px (string-pixel-width
+                          (propertize time-str 'face 'org-time-grid)))
+                   (align-x (max slot-min-px (- slot-right-px t-px))))
+              (delete-region b-end c-beg)
+              (goto-char b-end)
+              (insert (propertize time-str 'face 'org-time-grid))
+              (setq c-beg (point)
+                    c-end (1+ c-beg)
+                    eol (line-end-position))
+              (put-text-property b-beg b-end 'display
+                                 `(space :align-to (,align-x)))
+              (put-text-property b-beg b-end 'bs-org-agenda-aligned t)
+              (put-text-property c-beg (min (1+ c-end) eol) 'display
+                                 `(space :align-to (,title-x-px)))
+              (when props
+                (add-text-properties bol eol props)))))))))
+
+(defun bs-org-agenda--realign-tags-on-line (bol eol layout)
+  "Re-align right-rail tags on already-aligned line [BOL, EOL).
+LAYOUT supplies pixel column offsets."
+  (when-let* ((span (bs-org-agenda--find-tag-span bol eol)))
+    (let* ((g-beg (nth 0 span))
+           (t-beg (nth 1 span))
+           (t-end (nth 2 span))
+           (cw (plist-get layout :cw))
+           (gap-px (plist-get layout :gap-px))
+           (title-x-px (plist-get layout :title-x))
+           (right-edge-x (plist-get layout :right-edge-x))
+           (line-props (bs-org-agenda--extract-props
+                        (text-properties-at bol)))
+           (filtered-p
+            (eq (get-text-property bol 'invisible) 'org-filtered))
+           (filter-type (get-text-property bol 'org-filter-type)))
+      (bs-org-agenda--normalize-tag-colons t-beg t-end)
+      (let* ((t-px (bs-org-agenda--string-pixel-width
+                    (buffer-substring t-beg t-end)))
+             (pre-px (bs-org-agenda--string-pixel-width
+                      (buffer-substring bol g-beg)))
+             (align-x
+              (max (+ title-x-px cw)
+                   (+ pre-px gap-px)
+                   (- right-edge-x t-px))))
+        (delete-region g-beg t-beg)
+        (goto-char g-beg)
+        (insert (propertize " " 'display
+                            `(space :align-to (,align-x))))
+        (when line-props
+          (add-text-properties g-beg (1+ g-beg) line-props))
+        (when filtered-p
+          (add-text-properties
+           g-beg (1+ g-beg)
+           (list 'invisible 'org-filtered
+                 'org-filter-type filter-type)))))))
+
+(defun bs-org-agenda--align-item-line (bol eol marker layout)
+  "Align an agenda item line in [BOL, EOL) for MARKER using LAYOUT."
+  (let* ((cw (plist-get layout :cw))
+         (gap-px (plist-get layout :gap-px))
+         (slot-min-px (plist-get layout :slot-min-x))
+         (slot-right-px (plist-get layout :slot-right-x))
+         (todo-x-px (plist-get layout :todo-x))
+         (pri-x-px (plist-get layout :pri-x))
+         (title-x-px (plist-get layout :title-x))
+         (meta-right-x (plist-get layout :meta-right-x))
+         (right-edge-x (plist-get layout :right-edge-x))
+         (type (get-text-property bol 'type))
+         (is-habit
+          (or (get-text-property bol 'org-habit-p)
+              (get-text-property bol 'bs-org-agenda-habit-p)))
+         (filtered-p
+          (eq (get-text-property bol 'invisible) 'org-filtered))
+         (filter-type (get-text-property bol 'org-filter-type))
+         (raw-props (text-properties-at bol))
+         (line-props (bs-org-agenda--extract-props raw-props))
+         (redo-props (bs-org-agenda--extract-props
+                      raw-props bs-org-agenda--redo-properties))
+         (marker-buf (marker-buffer marker))
+         (title-beg nil)
+         (align-b-beg nil)
+         (align-b-end nil)
+         (meta-str (when marker-buf
+                     (with-current-buffer marker-buf
+                       (save-excursion
+                         (save-restriction
+                           (widen)
+                           (goto-char marker)
+                           (bs-org-agenda--inline-meta)))))))
+    (goto-char bol)
+    (when (search-forward "\u200b" eol t)
+      (let ((b-beg (match-beginning 0))
+            (b-end (match-end 0)))
+        (if (get-text-property b-beg 'bs-org-agenda-aligned)
+            (bs-org-agenda--realign-tags-on-line bol eol layout)
+          (setq align-b-beg b-beg
+                align-b-end b-end)
+          (goto-char b-end)
+          (when (search-forward "\u200c" eol t)
+            (let* ((c-beg (match-beginning 0))
+                   (c-end (match-end 0))
+                   (slot-raw (buffer-substring b-end c-beg))
+                   (slot-trimmed
+                    (bs-org-agenda--normalize-slot slot-raw))
+                   (slot-str
+                    (if (and marker-buf
+                             (string-empty-p slot-trimmed)
+                             (member type '("timestamp"
+                                            "scheduled"
+                                            "deadline"
+                                            "past-scheduled"
+                                            "upcoming-deadline"
+                                            "habit"
+                                            "block"
+                                            "sexp")))
+                        (with-current-buffer marker-buf
+                          (save-excursion
+                            (save-restriction
+                              (widen)
+                              (goto-char marker)
+                              (bs-org-agenda-day-slot))))
+                      slot-trimmed)))
+              (let* ((slot-budget (- slot-right-px slot-min-px))
+                     (raw-s-px
+                      (bs-org-agenda--string-pixel-width slot-str)))
+                (when (> raw-s-px slot-budget)
+                  (let ((trunc (bs-org-agenda--truncate-to-px
+                                slot-str slot-budget)))
+                    (put-text-property
+                     0 (length trunc) 'help-echo
+                     (substring-no-properties slot-str) trunc)
+                    (setq slot-str trunc))))
+              (delete-region b-end c-beg)
+              (goto-char b-end)
+              (insert slot-str)
+              (setq c-beg (point)
+                    c-end (1+ c-beg)
+                    eol (line-end-position))
+              (let* ((s-px
+                      (bs-org-agenda--string-pixel-width slot-str))
+                     (slot-align-x
+                      (max slot-min-px (- slot-right-px s-px))))
+                (put-text-property
+                 b-beg b-end 'display
+                 `(space :align-to (,slot-align-x))))
+              (goto-char c-end)
+              (let ((case-fold-search nil)
+                    (todo-re
+                     (get-text-property bol 'org-todo-regexp)))
+                (cond
+                 ((and todo-re
+                       (looking-at
+                        (concat " \\(?:" todo-re "\\)\\(?: \\|$\\)")))
+                  (let* ((after-todo (match-end 0))
+                         (has-space
+                          (and (> after-todo (1+ c-end))
+                               (eq (char-before after-todo) ?\s))))
+                    (put-text-property
+                     c-beg (1+ c-end) 'display
+                     `(space :align-to (,todo-x-px)))
+                    (goto-char after-todo)
+                    (if (and has-space
+                             (looking-at bs-org-agenda--priority-re))
+                        (let* ((after-pri (match-end 0))
+                               (pri-space
+                                (and (> after-pri after-todo)
+                                     (eq (char-before after-pri)
+                                         ?\s))))
+                          (put-text-property
+                           (1- after-todo) after-todo 'display
+                           `(space :align-to (,pri-x-px)))
+                          (when pri-space
+                            (put-text-property
+                             (1- after-pri) after-pri 'display
+                             `(space :align-to (,title-x-px))))
+                          (setq title-beg after-pri
+                                eol (line-end-position)))
+                      (when has-space
+                        (put-text-property
+                         (1- after-todo) after-todo 'display
+                         `(space :align-to (,title-x-px))))
+                      (setq title-beg after-todo
+                            eol (line-end-position)))))
+                 ((looking-at (concat " " bs-org-agenda--priority-re))
+                  (let* ((after-pri (match-end 0))
+                         (pri-space
+                          (and (> after-pri (1+ c-end))
+                               (eq (char-before after-pri) ?\s))))
+                    (put-text-property
+                     c-beg (1+ c-end) 'display
+                     `(space :align-to (,pri-x-px)))
+                    (when pri-space
+                      (put-text-property
+                       (1- after-pri) after-pri 'display
+                       `(space :align-to (,title-x-px))))
+                    (setq title-beg after-pri
+                          eol (line-end-position))))
+                 (t
+                  (put-text-property
+                   c-beg (min (1+ c-end) eol) 'display
+                   `(space :align-to (,title-x-px)))
+                  (setq title-beg (min (1+ c-end) eol))))))))))
+
+    (when title-beg
+      (let* ((tag-min (max bol (1- title-beg)))
+             (span (bs-org-agenda--find-tag-span tag-min eol))
+             (gap-beg (nth 0 span))
+             (tag-beg (nth 1 span))
+             (tag-end (nth 2 span))
+             (tag-px (if span
+                         (progn
+                           (bs-org-agenda--normalize-tag-colons
+                            tag-beg tag-end)
+                           (bs-org-agenda--string-pixel-width
+                            (buffer-substring tag-beg tag-end)))
+                       0))
+             (habit-span
+              (let ((pos title-beg)
+                    (limit (max title-beg (or gap-beg eol)))
+                    hb he)
+                (while (< pos limit)
+                  (when (bs-org-agenda--habit-face-p
+                         (get-text-property pos 'face))
+                    (unless hb (setq hb pos))
+                    (setq he (1+ pos)))
+                  (setq pos (1+ pos)))
+                (and hb he (list hb he))))
+             (habit-beg (nth 0 habit-span))
+             (habit-end (nth 1 habit-span))
+             (habit-str
+              (or (and habit-span
+                       (buffer-substring habit-beg habit-end))
+                  (and is-habit
+                       (bs-org-agenda--build-habit-graph marker))))
+             (aux-str meta-str)
+             (aux-px (if aux-str (string-pixel-width aux-str) 0))
+             (body-end (max title-beg (or habit-beg gap-beg eol))))
+        (save-excursion
+          (goto-char body-end)
+          (skip-chars-backward " \t" title-beg)
+          (setq body-end (point)))
+        (when habit-span
+          (delete-region body-end (or gap-beg eol))
+          (when (and span (= gap-beg tag-beg))
+            (goto-char body-end)
+            (insert " "))
+          (setq eol (line-end-position)))
+        (let* ((aux-start-x (and aux-str (- meta-right-x aux-px)))
+               (tag-start-x (and span (- right-edge-x tag-px)))
+               (content-limit-x
+                (cond
+                 (aux-start-x (- aux-start-x gap-px))
+                 (tag-start-x (- tag-start-x gap-px))
+                 (t right-edge-x)))
+               (max-body-px
+                (max (* 12 cw) (- content-limit-x title-x-px)))
+               (body-str (buffer-substring title-beg body-end)))
+          (when (> (bs-org-agenda--string-pixel-width body-str)
+                   max-body-px)
+            (let ((trunc (bs-org-agenda--truncate-to-px
+                          body-str max-body-px)))
+              (put-text-property 0 (length trunc) 'help-echo
+                                 (substring-no-properties body-str)
+                                 trunc)
+              (delete-region title-beg body-end)
+              (goto-char title-beg)
+              (insert trunc)
+              (setq eol (line-end-position)
+                    body-end (point)))))
+        (let ((tag-search-start (max bol (1- body-end))))
+          (when aux-str
+            (let* ((span-a (and span
+                                (bs-org-agenda--find-tag-span
+                                 (max bol (1- body-end)) eol)))
+                   (empty-before-tag
+                    (and span-a (< (nth 0 span-a) body-end)))
+                   (limit-a (if span-a
+                                (max body-end (nth 0 span-a))
+                              eol))
+                   (body-end-px
+                    (bs-org-agenda--string-pixel-width
+                     (buffer-substring bol body-end)))
+                   (aux-align-x
+                    (max (+ title-x-px cw)
+                         (+ body-end-px gap-px)
+                         (- meta-right-x aux-px))))
+              (delete-region body-end limit-a)
+              (goto-char body-end)
+              (insert (propertize " " 'display
+                                  `(space :align-to (,aux-align-x)))
+                      aux-str)
+              (setq tag-search-start (point))
+              (when empty-before-tag
+                (insert " "))
+              (setq eol (line-end-position))))
+          (when-let* ((span2
+                       (and span
+                            (bs-org-agenda--find-tag-span
+                             tag-search-start eol))))
+            (let* ((g-beg (nth 0 span2))
+                   (t-beg (nth 1 span2))
+                   (t-end (nth 2 span2))
+                   (t-px (bs-org-agenda--string-pixel-width
+                          (buffer-substring t-beg t-end)))
+                   (pre-px (bs-org-agenda--string-pixel-width
+                            (buffer-substring bol g-beg)))
+                   (align-x
+                    (max (+ title-x-px cw)
+                         (+ pre-px gap-px)
+                         (- right-edge-x t-px))))
+              (delete-region g-beg t-beg)
+              (goto-char g-beg)
+              (insert (propertize " " 'display
+                                  `(space :align-to (,align-x))))
+              (setq eol (line-end-position)))))
+        (when line-props
+          (add-text-properties bol eol line-props))
+        (remove-text-properties
+         bol eol '(org-habit-p nil bs-org-agenda-habit-p nil))
+        (when habit-str
+          (put-text-property bol eol 'bs-org-agenda-habit-p t))
+        (when align-b-beg
+          (put-text-property
+           align-b-beg align-b-end 'bs-org-agenda-aligned t))
+        (when filtered-p
+          (add-text-properties
+           bol eol (list 'invisible 'org-filtered
+                         'org-filter-type filter-type)))
+        ;; Remove any stale second-line habit ribbon right below this
+        ;; item (e.g. during narrowed `org-agenda-change-all-lines').
+        (save-restriction
+          (widen)
+          (when (< eol (point-max))
+            (let ((next-bol (1+ eol)))
+              (when (and (< next-bol (point-max))
+                         (get-text-property
+                          next-bol 'bs-org-agenda-habit-ribbon))
+                (let ((next-eol
+                       (save-excursion
+                         (goto-char next-bol)
+                         (line-end-position))))
+                  (delete-region eol next-eol))))))
+        (when habit-str
+          (goto-char eol)
+          (let ((rib-start (1+ (point))))
+            (insert "\n"
+                    (propertize " " 'display
+                                `(space :align-to (,title-x-px)))
+                    (bs-org-agenda--format-habit-tiles habit-str))
+            (when redo-props
+              (add-text-properties
+               eol (line-end-position) redo-props))
+            (add-text-properties
+             rib-start (line-end-position)
+             '(bs-org-agenda-habit-ribbon t type "habit-ribbon"))
+            (when filtered-p
+              (add-text-properties
+               eol (line-end-position)
+               (list 'invisible 'org-filtered
+                     'org-filter-type filter-type))))
+          (goto-char (line-beginning-position)))))))
+
+(defun bs-org-agenda--align-current-line (layout)
+  "Align the current agenda line using pixel metrics in LAYOUT."
+  (let ((bol (line-beginning-position))
+        (eol (line-end-position))
+        (marker (get-text-property (line-beginning-position)
+                                   'org-marker)))
+    (cond
+     (marker
+      (bs-org-agenda--align-item-line bol eol marker layout))
+     ((and (get-text-property bol 'time-of-day)
+           (bs-org-agenda--line-has-face-p
+            bol eol 'org-agenda-current-time))
+      (bs-org-agenda--align-current-time-line bol eol layout))
+     ((get-text-property bol 'time-of-day)
+      (bs-org-agenda--align-grid-line bol eol layout)))))
+
+(defun bs-org-agenda--add-breathing-room (win-px cw margin-px)
+  "Add vertical spacing between days, major blocks, and subgroups.
+WIN-PX, CW, and MARGIN-PX determine the hairline rule width."
+  (let* ((right-edge-x (- win-px margin-px))
+         (left-x (* 2 cw))
+         (rule-face 'shadow)
+         (dash-px (max 1 (string-pixel-width
+                          (propertize "─" 'face rule-face))))
+         (rule-str
+          (propertize
+           (make-string
+            (max 1 (/ (- right-edge-x left-x) dash-px)) ?─)
+           'face rule-face))
+         (seen-date nil)
+         (seen-block nil)
+         (in-header nil)
+         (seen-group-in-block nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (let* ((bol (line-beginning-position))
+               (face (get-text-property bol 'face))
+               (is-structure-face
+                (or (eq face 'org-agenda-structure)
+                    (and (listp face)
+                         (memq 'org-agenda-structure face))))
+               (is-date
+                (and (get-text-property bol 'org-date-line)
+                     (not is-structure-face)
+                     (not (get-text-property
+                           bol 'org-agenda-structural-header))))
+               (is-group
+                (or (eq face 'org-super-agenda-header)
+                    (and (listp face)
+                         (memq 'org-super-agenda-header face))))
+               (is-header
+                (and (not is-date)
+                     (not is-group)
+                     (not (get-text-property bol 'org-marker))
+                     (not (get-text-property bol 'time-of-day))
+                     (not (looking-at-p "^[ \t]*$"))
+                     (or (= bol (point-min))
+                         is-structure-face))))
+          (cond
+           (is-date
+            (setq seen-block t
+                  in-header nil
+                  seen-group-in-block nil)
+            (if seen-date
+                (let ((redo-props
+                       (bs-org-agenda--extract-props
+                        (text-properties-at bol)
+                        bs-org-agenda--redo-properties)))
+                  (goto-char bol)
+                  (insert "\n")
+                  (when redo-props
+                    (add-text-properties bol (1+ bol) redo-props)))
+              (setq seen-date t)))
+           (is-group
+            (setq seen-block t
+                  in-header nil)
+            (goto-char bol)
+            (let* ((props (text-properties-at bol))
+                   (redo-props
+                    (bs-org-agenda--extract-props
+                     props bs-org-agenda--redo-properties)))
+              (when (looking-at "^[ \t]+")
+                (delete-region bol (match-end 0)))
+              (insert "  ")
+              (set-text-properties bol (+ bol 2) props)
+              (if seen-group-in-block
+                  (let ((prev-blank
+                         (and (> (line-beginning-position)
+                                 (point-min))
+                              (save-excursion
+                                (forward-line -1)
+                                (and
+                                 (not
+                                  (get-text-property
+                                   (line-beginning-position)
+                                   'bs-org-agenda-habit-ribbon))
+                                 (looking-at-p "^[ \t]*$"))))))
+                    (unless prev-blank
+                      (goto-char (line-beginning-position))
+                      (let ((ins-beg (point)))
+                        (insert "\n")
+                        (when redo-props
+                          (add-text-properties
+                           ins-beg (point) redo-props)))))
+                (setq seen-group-in-block t))))
+           (is-header
+            (setq seen-group-in-block nil
+                  seen-date nil)
+            (goto-char bol)
+            (let* ((hdr-props (text-properties-at bol))
+                   (redo-props
+                    (bs-org-agenda--extract-props
+                     hdr-props bs-org-agenda--redo-properties)))
+              (unless (looking-at-p "  ")
+                ;; Preserve `point-min' properties such as
+                ;; `org-series-redo-cmd' so native span switches work.
+                (insert "  ")
+                (set-text-properties bol (+ bol 2) hdr-props))
+              (if (and seen-block
+                       (or (not in-header)
+                           (get-text-property
+                            bol 'org-agenda-structural-header)))
+                  (progn
+                    (goto-char (line-beginning-position))
+                    (let ((hdr-bol (point)))
+                      (while
+                          (and
+                           (> (point) (point-min))
+                           (save-excursion
+                             (forward-line -1)
+                             (and
+                              (not
+                               (get-text-property
+                                (line-beginning-position)
+                                'bs-org-agenda-habit-ribbon))
+                              (looking-at-p "^[ \t]*$"))))
+                        (forward-line -1))
+                      (delete-region (point) hdr-bol)
+                      (let ((sep-start (point)))
+                        (insert "\n  " rule-str "\n\n")
+                        (put-text-property
+                         sep-start (point)
+                         'bs-org-agenda-block-separator t)
+                        (when redo-props
+                          (add-text-properties
+                           sep-start (point) redo-props)))))
+                (setq seen-block t))
+              (setq in-header t)))
+           ((or (get-text-property bol 'org-marker)
+                (get-text-property bol 'time-of-day))
+            (setq seen-block t
+                  in-header nil))
+           (t
+            (setq in-header nil))))
+        (forward-line 1)))))
+
+(defun bs-org-agenda--restore-saved-faces (beg end)
+  "Apply saved `bs-org-agenda-face' spans to `face' in [BEG, END)."
+  (let ((pos beg))
+    (while (< pos end)
+      (let ((next (or (next-single-property-change
+                       pos 'bs-org-agenda-face nil end)
+                      end))
+            (saved (get-text-property pos 'bs-org-agenda-face)))
+        (when saved
+          (put-text-property pos next 'face saved))
+        (setq pos next)))))
+
+(defun bs-org-agenda--align-hook-active-p ()
+  "Return non-nil if `bs-org-agenda-align-columns' is active."
+  (let ((val org-agenda-finalize-hook))
+    (or (eq val #'bs-org-agenda-align-columns)
+        (and (listp val)
+             (or (memq #'bs-org-agenda-align-columns val)
+                 (and (memq t val)
+                      (let ((def (default-value
+                                  'org-agenda-finalize-hook)))
+                        (or (eq def #'bs-org-agenda-align-columns)
+                            (and (listp def)
+                                 (memq #'bs-org-agenda-align-columns
+                                       def))))))))))
+
+(defun bs-org-agenda--suppress-inline-habits (orig-fn &optional line)
+  "Skip inline `org-habit' splicing on aligned rows; run ORIG-FN.
+LINE is forwarded to `org-habit-insert-consistency-graphs'.  Rows
+without U+200B/U+200C sentinels keep native inline graphs."
+  (if (not (bs-org-agenda--align-hook-active-p))
+      (funcall orig-fn line)
+    (let ((inhibit-read-only t)
+          (saved nil))
+      (save-excursion
+        (goto-char (if line (line-beginning-position) (point-min)))
+        (while (not (eobp))
+          (let* ((bol (line-beginning-position))
+                 (eol (line-end-position))
+                 (habit (get-text-property bol 'org-habit-p)))
+            (when (and habit
+                       (progn
+                         (goto-char bol)
+                         (search-forward "\u200b" eol t))
+                       (search-forward "\u200c" eol t))
+              (push (list (copy-marker bol)
+                          (copy-marker eol)
+                          habit)
+                    saved)
+              (remove-text-properties bol eol '(org-habit-p nil))))
+          (forward-line 1)))
+      (unwind-protect
+          (funcall orig-fn line)
+        (dolist (entry saved)
+          (let ((beg (nth 0 entry))
+                (end (nth 1 entry))
+                (habit (nth 2 entry)))
+            (when (and (marker-buffer beg)
+                       (marker-buffer end)
+                       (< beg end))
+              (put-text-property beg end 'org-habit-p habit))
+            (set-marker beg nil)
+            (set-marker end nil)))))))
+
+(advice-add 'org-habit-insert-consistency-graphs
+            :around #'bs-org-agenda--suppress-inline-habits)
+
+(defun bs-org-agenda--preserve-block-separators (&rest _)
+  "Keep `bs-org-agenda-block-separator' spans visible after hiding."
+  (when (text-property-any (point-min) (point-max)
+                           'bs-org-agenda-block-separator t)
+    (let ((inhibit-read-only t)
+          (pos (point-min))
+          (limit (point-max)))
+      (while (< pos limit)
+        (let ((beg (text-property-any
+                    pos limit 'bs-org-agenda-block-separator t)))
+          (if (null beg)
+              (setq pos limit)
+            (let ((end (or (next-single-property-change
+                            beg 'bs-org-agenda-block-separator
+                            nil limit)
+                           limit)))
+              (let ((sep-hit
+                     (text-property-any
+                      beg end 'org-filter-type
+                      'org-super-agenda-filtered))
+                    (prev-hit
+                     (and (> beg (point-min))
+                          (eq (char-after (1- beg)) ?\n)
+                          (eq (get-text-property
+                               (1- beg) 'org-filter-type)
+                              'org-super-agenda-filtered))))
+                (when sep-hit
+                  (remove-text-properties
+                   beg end '(invisible nil org-filter-type nil)))
+                (when (or sep-hit prev-hit)
+                  (let ((p (1- beg)))
+                    (while (and (>= p (point-min)) (invisible-p p))
+                      (setq p (1- p)))
+                    (when (and (>= p (point-min))
+                               (not (eq (char-after p) ?\n)))
+                      (let ((nl
+                             (cond
+                              (prev-hit (1- beg))
+                              ((and (< (1+ p) beg)
+                                    (eq (char-after (1+ p)) ?\n)
+                                    (eq (get-text-property
+                                         (1+ p) 'org-filter-type)
+                                        'org-super-agenda-filtered))
+                               (1+ p)))))
+                        (when nl
+                          (remove-text-properties
+                           nl (1+ nl)
+                           '(invisible nil org-filter-type nil))))))))
+              (setq pos end))))))))
+
+;;;###autoload
+(defun bs-org-agenda-align-columns ()
+  "Align `*Org Agenda*' rows on the grid and add breathing room."
+  (unless (advice-member-p #'bs-org-agenda--suppress-inline-habits
+                           'org-habit-insert-consistency-graphs)
+    (advice-add 'org-habit-insert-consistency-graphs
+                :around #'bs-org-agenda--suppress-inline-habits))
+  (unless (advice-member-p #'bs-org-agenda--hide-habit-ribbon
+                           'org-agenda-filter-hide-line)
+    (advice-add 'org-agenda-filter-hide-line
+                :after #'bs-org-agenda--hide-habit-ribbon))
+  (unless (advice-member-p #'bs-org-agenda--prune-orphan-habit-ribbons
+                           'org-remove-subtree-entries-from-agenda)
+    (advice-add 'org-remove-subtree-entries-from-agenda
+                :after #'bs-org-agenda--prune-orphan-habit-ribbons))
+  (unless (advice-member-p #'bs-org-agenda--preserve-block-separators
+                           'org-super-agenda--hide-or-show-groups)
+    (advice-add 'org-super-agenda--hide-or-show-groups
+                :after #'bs-org-agenda--preserve-block-separators))
+  (setq-local truncate-lines t
+              line-spacing bs-org-agenda-line-spacing)
+  (let* ((inhibit-read-only t)
+         (narrowed (buffer-narrowed-p))
+         (breathing-done
+          (and (> (point-max) (point-min))
+               (text-property-any (point-min) (point-max)
+                                  'bs-org-agenda-breathing-room t)))
+         (win (or (get-buffer-window (current-buffer) t)
+                  (selected-window))))
+    (bs-org-agenda--restore-saved-faces (point-min) (point-max))
+    (let ((layout (bs-org-agenda--compute-layout win)))
+      (save-excursion
+        (goto-char (point-min))
+        (while (not (eobp))
+          (bs-org-agenda--align-current-line layout)
+          (forward-line 1)))
+      (unless (or narrowed breathing-done)
+        (bs-org-agenda--add-breathing-room
+         (plist-get layout :win-px)
+         (plist-get layout :cw)
+         (plist-get layout :margin-px))
+        (when (> (point-max) (point-min))
+          (put-text-property (point-min) (point-max)
+                             'bs-org-agenda-breathing-room t))
+        (when (and (bound-and-true-p org-super-agenda-mode)
+                   (bound-and-true-p
+                    org-super-agenda-hide-empty-groups)
+                   (fboundp 'org-super-agenda--hide-or-show-groups))
+          (save-excursion
+            (org-super-agenda--hide-or-show-groups))))
+      (bs-org-agenda--sync-habit-ribbon-visibility)
+      (when (and (window-live-p win)
+                 (eq (window-buffer win) (current-buffer))
+                 (eq (window-parameter win 'window-side) 'bottom))
+        (bs-org-agenda-fit-bottom-window win)))))
+
+(defun bs-org-agenda--active-span ()
+  "Return the active agenda span from `org-agenda-buffer'."
+  (or (and (boundp 'org-agenda-buffer)
+           (buffer-live-p org-agenda-buffer)
+           (buffer-local-value 'org-agenda-current-span
+                               org-agenda-buffer))
+      org-agenda-current-span
+      org-agenda-span))
+
+;;;###autoload
+(defun bs-org-agenda-skip-schedule ()
+  "Span-aware skip function for the Schedule agenda block."
+  (let* ((gtd (org-entry-get (point) "ORG_GTD"))
+         (ts (org-entry-get (point) "ORG_GTD_TIMESTAMP"))
+         (has-deadline (org-entry-get (point) "DEADLINE"))
+         (span (bs-org-agenda--active-span))
+         (multi-day (not (memq span '(day 1)))))
+    (cond
+     ((org-entry-is-done-p)
+      (org-entry-end-position))
+     ((null gtd)
+      nil)
+     ((member gtd '("Calendar" "Habit"))
+      nil)
+     ((and multi-day
+           (member gtd '("Delegated" "Tickler"))
+           ts
+           (string-match
+            "<\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)"
+            ts)
+           (> (org-time-string-to-absolute (match-string 1 ts))
+              (org-today)))
+      nil)
+     (has-deadline
+      nil)
+     (t
+      (org-entry-end-position)))))
+
+(defun bs-org-agenda--skip-unless-gtd-timestamp (relation)
+  "Skip entry unless it is an open GTD item matching RELATION."
+  (let ((gtd (org-entry-get (point) "ORG_GTD"))
+        (ts (org-entry-get (point) "ORG_GTD_TIMESTAMP")))
+    (if (and (not (org-entry-is-done-p))
+             (member gtd '("Calendar" "Delegated" "Tickler"))
+             ts
+             (string-match
+              "<\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)"
+              ts)
+             (let ((diff
+                    (- (org-time-string-to-absolute
+                        (match-string 1 ts))
+                       (org-today))))
+               (pcase relation
+                 ('past (< diff 0))
+                 ('today (and (= diff 0)
+                              (not (equal gtd "Calendar")))))))
+        nil
+      (org-entry-end-position))))
+
+;;;###autoload
+(defun bs-org-agenda-skip-unless-past ()
+  "Skip entry unless it is an overdue GTD timed or tickler item."
+  (bs-org-agenda--skip-unless-gtd-timestamp 'past))
+
+;;;###autoload
+(defun bs-org-agenda-skip-unless-today ()
+  "Skip entry unless it is a Delegated or Tickler item due today."
+  (bs-org-agenda--skip-unless-gtd-timestamp 'today))
+
+;;;###autoload
+(defun bs-org-agenda-project-item-p (item)
+  "Return non-nil when agenda ITEM belongs to an `org-gtd' project."
+  (when-let* (((stringp item))
+              ((> (length item) 0))
+              (marker (get-text-property 0 'org-marker item))
+              (buffer (marker-buffer marker))
+              (project
+               (with-current-buffer buffer
+                 (when (derived-mode-p 'org-mode)
+                   (org-entry-get marker "ORG_GTD_PROJECT")))))
+    (unless (string-empty-p project)
+      project)))
+
+(provide 'bs-org-agenda)
+;;; bs-org-agenda.el ends here
