@@ -210,7 +210,8 @@ Signal `user-error' when ADDRESSBOOK-ID is not configured."
 
 Signal `user-error' when no default address book is configured."
   (or (bs-contacts--metadata-get bs-contacts-default-addressbook 'id)
-      (user-error "No default writable contact address book is configured")))
+      (user-error
+       "No default writable contact address book is configured")))
 
 (defun bs-contacts--ensure-writable-addressbook (addressbook-id)
   "Return writable metadata for ADDRESSBOOK-ID.
@@ -220,10 +221,12 @@ address book and that address book is writable."
   (let ((addressbook (bs-contacts--addressbook addressbook-id)))
     (unless (equal addressbook-id
                    (bs-contacts--default-addressbook-id))
-      (user-error "Contact address book is not the default writable target: %s"
-                  addressbook-id))
+      (user-error
+       "Contact address book is not the default writable target: %s"
+       addressbook-id))
     (when (bs-contacts--metadata-get addressbook 'readOnly)
-      (user-error "Contact address book is read-only: %s" addressbook-id))
+      (user-error
+       "Contact address book is read-only: %s" addressbook-id))
     addressbook))
 
 (defun bs-contacts--make-contact (uid addressbook name emails)
@@ -274,14 +277,17 @@ must be a non-empty string."
 (defvar bs-contacts--cache-file-state nil
   "Local vCard state recorded when the cache was last populated.")
 
+(defvar bs-contacts--cache-addressbooks nil
+  "Configured address book snapshot for `bs-contacts--cache'.")
+
 (defvar bs-contacts--cache-last-check nil
   "Time of the last fallback local vCard state check.")
 
 (defvar bs-contacts--cache-generation 0
-  "Generation of the contact cache, advanced on invalidation and reload.")
+  "Contact cache generation, advanced on invalidation and reload.")
 
 (defvar bs-contacts--mail-cache-key nil
-  "Contact snapshot, history snapshot and filters for mail completion.")
+  "Snapshot and filters for the cached mail completion table.")
 
 (defvar bs-contacts--mail-cache nil
   "Merged mail completion table for `bs-contacts--mail-cache-key'.")
@@ -299,13 +305,13 @@ must be a non-empty string."
   "Current vdirsyncer process used for contact synchronization.")
 
 (defvar-local bs-contacts--edit-operation nil
-  "Operation performed when the current contact edit buffer is submitted.")
+  "Operation performed when submitting the current edit buffer.")
 
 (defvar-local bs-contacts--edit-addressbook nil
   "Stable address book ID associated with the current edit buffer.")
 
 (defvar-local bs-contacts--edit-uid nil
-  "Contact UID associated with the current edit buffer, or nil for creation.")
+  "Contact UID for the current edit buffer, or nil for creation.")
 
 (defvar-local bs-contacts--edit-key nil
   "Registry key for the current contact edit buffer.")
@@ -332,18 +338,19 @@ must be a non-empty string."
 
 (defun bs-contacts--local-file-state ()
   "Return a comparable state for configured local vCard files."
-  (mapcan
-   (lambda (path)
-     (cond
-      ((file-directory-p path)
-       (mapcar #'bs-contacts--file-state
-               (sort (directory-files-recursively path "\\.vcf\\'")
-                     #'string<)))
-      ((file-exists-p path)
-       (list (bs-contacts--file-state path)))
-      (t
-       (list (list path 'missing)))))
-   (bs-contacts--addressbook-paths)))
+  (let ((case-fold-search t))
+    (mapcan
+     (lambda (path)
+       (cond
+        ((file-directory-p path)
+         (mapcar #'bs-contacts--file-state
+                 (sort (directory-files-recursively path "\\.vcf\\'")
+                       #'string<)))
+        ((file-exists-p path)
+         (list (bs-contacts--file-state path)))
+        (t
+         (list (list path 'missing)))))
+     (bs-contacts--addressbook-paths))))
 
 (defun bs-contacts--invalidate-cache (&optional _event)
   "Mark the contact cache stale without modifying local vCard files.
@@ -362,24 +369,24 @@ notification callback."
         bs-contacts--watched-paths nil))
 
 (defun bs-contacts--ensure-watches ()
-  "Watch configured local address books when file notification is available."
-  (let ((paths (bs-contacts--addressbook-paths)))
-    (unless (equal paths bs-contacts--watched-paths)
+  "Watch configured address books when file notification works."
+  (let* ((paths (bs-contacts--addressbook-paths))
+         (watchable (cl-remove-if-not #'file-directory-p paths)))
+    (unless (equal watchable bs-contacts--watched-paths)
       (bs-contacts--remove-watches)
       (bs-contacts--invalidate-cache)
-      (setq bs-contacts--watched-paths paths)
+      (setq bs-contacts--watched-paths watchable)
       (when (and (require 'filenotify nil t)
                  (fboundp 'file-notify-add-watch))
-        (dolist (path paths)
-          (when (file-directory-p path)
-            (condition-case nil
-                (push (file-notify-add-watch
-                       path
-                       '(change attribute-change)
-                       #'bs-contacts--invalidate-cache)
-                      bs-contacts--watch-descriptors)
-              (file-notify-error nil)
-              (file-error nil))))))))
+        (dolist (path watchable)
+          (condition-case nil
+              (push (file-notify-add-watch
+                     path
+                     '(change attribute-change)
+                     #'bs-contacts--invalidate-cache)
+                    bs-contacts--watch-descriptors)
+            (file-notify-error nil)
+            (file-error nil)))))))
 
 (defun bs-contacts--fallback-check-due-p ()
   "Return non-nil when the local vCard fallback check is due."
@@ -403,25 +410,31 @@ notification callback."
 (defun bs-contacts--contacts ()
   "Return contacts, loading them lazily when the cache is stale."
   (bs-contacts--ensure-watches)
+  (unless (equal bs-contacts-addressbooks
+                 bs-contacts--cache-addressbooks)
+    (bs-contacts--invalidate-cache))
   (let ((state (bs-contacts--check-local-file-state)))
     (if bs-contacts--cache-valid-p
         bs-contacts--cache
-      (let* ((before (or state (bs-contacts--local-file-state)))
+      (let* ((addressbooks (copy-tree bs-contacts-addressbooks))
+             (before (or state (bs-contacts--local-file-state)))
              (generation bs-contacts--cache-generation)
              (contacts (bs-contacts--read-contacts))
              (after (bs-contacts--local-file-state)))
         (setq bs-contacts--cache contacts
+              bs-contacts--cache-addressbooks addressbooks
               bs-contacts--cache-file-state before
               bs-contacts--cache-last-check (current-time)
               bs-contacts--cache-valid-p
               (and (= generation bs-contacts--cache-generation)
+                   (equal addressbooks bs-contacts-addressbooks)
                    (equal before after)))
         (cl-incf bs-contacts--cache-generation)
         contacts))))
 
 ;;;###autoload
 (defun bs-contacts-refresh ()
-  "Discard derived contact data and reload it from local address books.
+  "Discard derived contact data and reload from local address books.
 
 This command queries khard and updates only the in-memory cache.  It
 does not modify vCard files or run synchronization."
@@ -444,37 +457,60 @@ does not modify vCard files or run synchronization."
     (if (string-empty-p text) "no diagnostic output" text)))
 
 (defun bs-contacts--process-filter (process output)
-  "Append OUTPUT from PROCESS, terminating commands with excessive output."
+  "Append OUTPUT from PROCESS, aborting commands with huge output."
   (let ((owner (or (process-get process 'bs-contacts-owner) process)))
     (when (buffer-live-p (process-buffer process))
       (with-current-buffer (process-buffer process)
-        (if (> (+ (1- (position-bytes (point-max))) (string-bytes output))
+        (if (> (+ (1- (position-bytes (point-max)))
+                  (string-bytes output))
                bs-contacts--process-output-limit)
             (progn
               (process-put owner 'bs-contacts-output-overflow t)
               (when (process-live-p owner)
-                (delete-process owner)))
+                (delete-process owner))
+              (when (and (not (eq process owner))
+                         (process-live-p process))
+                (delete-process process)))
           (goto-char (point-max))
           (insert output))))))
 
+(defun bs-contacts--process-directory ()
+  "Return an existing local directory for contact subprocesses."
+  (cond
+   ((and (stringp default-directory)
+         (not (file-remote-p default-directory))
+         (file-directory-p default-directory))
+    default-directory)
+   ((and (stringp temporary-file-directory)
+         (file-directory-p temporary-file-directory))
+    temporary-file-directory)
+   (t "/")))
+
 (defun bs-contacts--call-khard
-    (operation addressbook-id arguments &optional input)
+    (operation addressbook-id arguments
+               &optional input allow-empty-exit-1)
   "Run khard OPERATION with ARGUMENTS and return standard output.
 
 ADDRESSBOOK-ID is used only to describe the operation and may be nil.
 When INPUT is non-nil, send it to khard's standard input before
-closing the stream.
-Signal `user-error' if khard cannot be started or exits unsuccessfully.
+closing the stream.  When ALLOW-EMPTY-EXIT-1 is non-nil, treat exit
+status 1 with empty standard output and standard error as an empty
+result (as returned by `khard list --parsable' for zero matches).
+Signal `user-error' if khard cannot start or exits unsuccessfully.
 Standard output and standard error are captured separately.  Every
 element of ARGUMENTS is passed as a distinct process argument.
 Abort after `bs-contacts-khard-timeout' seconds or excessive output."
   (unless (and (numberp bs-contacts-khard-timeout)
                (> bs-contacts-khard-timeout 0))
     (user-error "Khard timeout must be positive"))
-  (let ((stdout-buffer (generate-new-buffer " *bs-contacts-khard-output*"))
-        (stderr-buffer (generate-new-buffer " *bs-contacts-khard-error*"))
+  (let ((default-directory (bs-contacts--process-directory))
+        (stdout-buffer
+         (generate-new-buffer " *bs-contacts-khard-output*"))
+        (stderr-buffer
+         (generate-new-buffer " *bs-contacts-khard-error*"))
         (deadline (+ (float-time) bs-contacts-khard-timeout))
-        process)
+        process
+        stderr-process)
     (unwind-protect
         (condition-case error-data
             (progn
@@ -490,27 +526,70 @@ Abort after `bs-contacts-khard-timeout' seconds or excessive output."
                      :filter #'bs-contacts--process-filter
                      :sentinel #'ignore
                      :stderr stderr-buffer))
-              (when-let* ((stderr-process (get-buffer-process stderr-buffer)))
-                (process-put stderr-process 'bs-contacts-owner process)
-                (set-process-filter stderr-process #'bs-contacts--process-filter))
-              (when input
-                (process-send-string process input))
-              (process-send-eof process)
+              (when (setq stderr-process
+                          (get-buffer-process stderr-buffer))
+                (set-process-query-on-exit-flag stderr-process nil)
+                (set-process-sentinel stderr-process #'ignore)
+                (process-put stderr-process
+                             'bs-contacts-owner process)
+                (set-process-filter stderr-process
+                                    #'bs-contacts--process-filter))
+              (when (and input (process-live-p process))
+                (ignore-errors
+                  (process-send-string process input)))
+              (when (process-live-p process)
+                (ignore-errors
+                  (process-send-eof process)))
               (while (process-live-p process)
+                (let ((remaining (- deadline (float-time))))
+                  (when (<= remaining 0)
+                    (user-error "Khard %s timed out after %s seconds"
+                                operation bs-contacts-khard-timeout))
+                  (accept-process-output
+                   process (min 0.1 remaining))))
+              (while (and (not (process-get
+                                process 'bs-contacts-output-overflow))
+                          (accept-process-output process 0 nil t))
                 (when (>= (float-time) deadline)
                   (user-error "Khard %s timed out after %s seconds"
-                              operation bs-contacts-khard-timeout))
-                (accept-process-output process 0.1))
+                              operation bs-contacts-khard-timeout)))
+              (while (and stderr-process
+                          (not (process-get
+                                process 'bs-contacts-output-overflow))
+                          (process-live-p stderr-process))
+                (let ((remaining (- deadline (float-time))))
+                  (when (<= remaining 0)
+                    (user-error "Khard %s timed out after %s seconds"
+                                operation bs-contacts-khard-timeout))
+                  (accept-process-output stderr-process
+                                         (min 0.05 remaining))))
+              (while (and stderr-process
+                          (not (process-get
+                                process 'bs-contacts-output-overflow))
+                          (accept-process-output
+                           stderr-process 0 nil t))
+                (when (>= (float-time) deadline)
+                  (user-error "Khard %s timed out after %s seconds"
+                              operation bs-contacts-khard-timeout)))
               (when (process-get process 'bs-contacts-output-overflow)
-                (user-error "Khard %s produced excessive output" operation))
+                (user-error
+                 "Khard %s produced excessive output" operation))
               (let ((stdout (with-current-buffer stdout-buffer
                               (buffer-string)))
                     (stderr (with-current-buffer stderr-buffer
                               (buffer-string)))
                     (exit-status (process-exit-status process)))
-                (if (and (eq (process-status process) 'exit)
-                         (zerop exit-status))
-                    stdout
+                (cond
+                 ((and (eq (process-status process) 'exit)
+                       (zerop exit-status))
+                  stdout)
+                 ((and allow-empty-exit-1
+                       (eq (process-status process) 'exit)
+                       (= exit-status 1)
+                       (string-empty-p stdout)
+                       (string-empty-p stderr))
+                  "")
+                 (t
                   (user-error
                    "Khard %s failed%s (status %s): %s"
                    operation
@@ -518,26 +597,31 @@ Abort after `bs-contacts-khard-timeout' seconds or excessive output."
                        (format " for address book %s" addressbook-id)
                      "")
                    exit-status
-                   (bs-contacts--process-error-text stdout stderr)))))
-          (file-missing
+                   (bs-contacts--process-error-text
+                    stdout stderr))))))
+          (file-error
            (user-error "Cannot run khard command %s: %s"
                        bs-contacts-khard-command
                        (error-message-string error-data))))
       (when (and process (process-live-p process))
         (delete-process process))
+      (when (and stderr-process (process-live-p stderr-process))
+        (delete-process stderr-process))
       (when (buffer-live-p stdout-buffer)
         (kill-buffer stdout-buffer))
       (when (buffer-live-p stderr-buffer)
         (kill-buffer stderr-buffer)))))
 
-(defun bs-contacts--khard-addressbook-name (addressbook-id &optional writable)
+(defun bs-contacts--khard-addressbook-name
+    (addressbook-id &optional writable)
   "Return khard's name for ADDRESSBOOK-ID.
 
-When WRITABLE is non-nil, require the address book to be the configured
-default writable target."
+When WRITABLE is non-nil, require the address book to be the default
+writable target."
   (let* ((addressbook
           (if writable
-              (bs-contacts--ensure-writable-addressbook addressbook-id)
+              (bs-contacts--ensure-writable-addressbook
+               addressbook-id)
             (bs-contacts--addressbook addressbook-id)))
          (name (bs-contacts--metadata-get addressbook 'khardName)))
     (unless (and (stringp name)
@@ -555,11 +639,13 @@ default writable target."
      addressbook-id
      (list "--addressbook" addressbook-name
            "--parsable"
-           "--fields" "uid,formatted_name,address_book"))))
+           "--fields" "uid,formatted_name,address_book")
+     nil
+     t)))
 
 (defun bs-contacts--khard-uid-query (addressbook-id uid)
   "Return a unique khard UID query for UID in ADDRESSBOOK-ID.
-Reject missing contacts, substring collisions and unexpected address books."
+Reject missing contacts, substring matches, and wrong address books."
   (unless (and (stringp uid) (not (string-empty-p uid)))
     (user-error "Contact UID must be a non-empty string"))
   (let* ((name (bs-contacts--khard-addressbook-name addressbook-id))
@@ -567,8 +653,10 @@ Reject missing contacts, substring collisions and unexpected address books."
          (output (bs-contacts--call-khard
                   "list" addressbook-id
                   (list "--addressbook" name "--parsable"
-                        "--fields" "uid,address_book" "--" query)))
-         (lines (split-string (string-trim-right output) "\n" t)))
+                        "--fields" "uid,address_book" "--" query)
+                  nil
+                  t))
+         (lines (split-string output "[\r\n]+" t)))
     (unless (equal lines (list (concat uid "\t" name)))
       (user-error "Contact UID is missing or ambiguous in %s: %s"
                   addressbook-id uid))
@@ -660,12 +748,15 @@ function.  Return khard's standard output after successful removal."
   "Return decoded PROPERTY values from machine-readable VCARD."
   (let ((case-fold-search t)
         values)
-    (dolist (line (split-string (bs-contacts--unfold-vcard vcard) "\n" t))
+    (dolist (line (split-string (bs-contacts--unfold-vcard vcard)
+                                "\n" t))
       (when (string-match
              (concat "\\`\\(?:[^.;:]+\\.\\)?" (regexp-quote property)
-                     "\\(?:;[^:]*\\)?:\\(.*\\)\\'")
+                     "\\(?:;\\(?:[^:\"]\\|\"[^\"]*\"\\)*\\)?"
+                     ":\\(.*\\)\\'")
              line)
-        (push (bs-contacts--unescape-vcard-value (match-string 1 line))
+        (push (bs-contacts--unescape-vcard-value
+               (match-string 1 line))
               values)))
     (nreverse values)))
 
@@ -684,12 +775,14 @@ function.  Return khard's standard output after successful removal."
 (defun bs-contacts--addressbook-emails (addressbook-id)
   "Return a UID-to-emails table from ADDRESSBOOK-ID's local vCards.
 Ask khard for all filenames once, then read those files directly."
-  (let ((output (bs-contacts--call-khard
-                 "filename" addressbook-id
-                 (list "--addressbook"
-                       (bs-contacts--khard-addressbook-name addressbook-id))))
+  (let ((output
+         (bs-contacts--call-khard
+          "filename" addressbook-id
+          (list "--addressbook"
+                (bs-contacts--khard-addressbook-name
+                 addressbook-id))))
         (emails (make-hash-table :test #'equal)))
-    (dolist (file (split-string (string-trim-right output) "\n" t))
+    (dolist (file (split-string output "[\r\n]+" t))
       (with-temp-buffer
         (insert-file-contents file)
         (let* ((vcard (buffer-string))
@@ -698,7 +791,8 @@ Ask khard for all filenames once, then read those files directly."
           (unless (and (= (length uids) 1) (not (string-empty-p uid)))
             (error "Expected one non-empty contact UID in %s" file))
           (unless (eq (gethash uid emails 'missing) 'missing)
-            (error "Duplicate contact UID in %s: %s" addressbook-id uid))
+            (error "Duplicate contact UID in %s: %s"
+                   addressbook-id uid))
           (puthash uid (bs-contacts--vcard-emails vcard) emails))))
     emails))
 
@@ -719,7 +813,8 @@ contains email lists read in bulk from that address book's vCards."
                addressbook-id reported-addressbook))
       (let ((emails (gethash uid emails-by-uid 'missing)))
         (when (eq emails 'missing)
-          (error "Contact changed while reading %s: %s" addressbook-id uid))
+          (error "Contact changed while reading %s: %s"
+                 addressbook-id uid))
         (bs-contacts--make-contact uid addressbook-id name emails)))))
 
 (defun bs-contacts--read-addressbook (addressbook-id)
@@ -734,10 +829,10 @@ contains email lists read in bulk from that address book's vCards."
          (lambda (line)
            (bs-contacts--parse-list-line
             line addressbook-id addressbook-name emails))
-         (split-string (string-trim-right output) "\n" t))))))
+         (split-string output "[\r\n]+" t))))))
 
 (defun bs-contacts--read-contacts ()
-  "Read contacts from every configured local address book through khard."
+  "Read contacts from every configured address book through khard."
   (mapcan
    (lambda (entry)
      (bs-contacts--read-addressbook (car entry)))
@@ -776,7 +871,8 @@ non-nil.  Signal `user-error' when no contact is available."
             (bs-contacts--completion-table (mapcar #'car candidates))
             nil
             t)))
-      (cdr (assoc selection candidates)))))
+      (or (cdr (assoc selection candidates))
+          (user-error "No contact selected")))))
 
 ;;;###autoload
 (defun bs-contacts-select ()
@@ -853,12 +949,17 @@ FUNCTION's return value."
   (let ((input-file (make-temp-file "bs-contacts-" nil ".yaml")))
     (unwind-protect
         (progn
-          (write-region (point-min) (point-max) input-file nil 'silent)
+          (save-restriction
+            (widen)
+            (let ((coding-system-for-write 'utf-8-unix))
+              (write-region (point-min) (point-max) input-file
+                            nil 'silent)))
           (funcall function input-file))
       (when (file-exists-p input-file)
         (delete-file input-file)))))
 
-(defun bs-contacts--open-edit-buffer (operation addressbook-id uid contents)
+(defun bs-contacts--open-edit-buffer
+    (operation addressbook-id uid contents)
   "Open a contact YAML buffer for OPERATION and return it.
 
 ADDRESSBOOK-ID is the stable target address book ID.  UID is nil for
@@ -882,6 +983,8 @@ the initial YAML text."
                  buffer
                  bs-contacts--edit-buffers)
         (add-hook 'kill-buffer-hook
+                  #'bs-contacts--unregister-edit-buffer nil t)
+        (add-hook 'change-major-mode-hook
                   #'bs-contacts--unregister-edit-buffer nil t))
       (set-buffer-modified-p nil))
     (pop-to-buffer buffer)
@@ -900,7 +1003,10 @@ the initial YAML text."
   "Return a live edit buffer for ADDRESSBOOK-ID and UID, or nil."
   (let* ((key (cons addressbook-id uid))
          (buffer (gethash key bs-contacts--edit-buffers)))
-    (if (buffer-live-p buffer)
+    (if (and (buffer-live-p buffer)
+             (with-current-buffer buffer
+               (and (derived-mode-p 'bs-contacts-edit-mode)
+                    (equal bs-contacts--edit-key key))))
         buffer
       (remhash key bs-contacts--edit-buffers)
       nil)))
@@ -915,22 +1021,32 @@ the initial YAML text."
   (with-current-buffer buffer
     (let ((case-fold-search t))
       (save-excursion
-        (goto-char (point-min))
-        (cond
-         ((re-search-forward "server disconnected" nil t)
-          "server disconnected")
-         ((re-search-forward "\\bconflict\\(?:ed\\|ing\\|s\\)?\\b" nil t)
-          "contact conflict")
-         ((re-search-forward
-           "\\(?:completely emptied\\|--force-delete\\)"
-           nil t)
-          "whole-address-book deletion protection"))))))
+        (save-restriction
+          (widen)
+          (goto-char (point-min))
+          (when (looking-at-p "Command: ")
+            (forward-line 1))
+          (let ((output-start (point)))
+            (cond
+             ((progn (goto-char output-start)
+                     (re-search-forward "server disconnected" nil t))
+              "server disconnected")
+             ((progn (goto-char output-start)
+                     (re-search-forward
+                      "\\bconflict\\(?:ed\\|ing\\|s\\)?\\b" nil t))
+              "contact conflict")
+             ((progn (goto-char output-start)
+                     (re-search-forward
+                      "\\(?:completely emptied\\|--force-delete\\)"
+                      nil t))
+              "whole-address-book deletion protection"))))))))
 
 (defun bs-contacts--sync-sentinel (process _event)
   "Handle completion of contact sync PROCESS."
   (when (memq (process-status process) '(exit signal))
     (let* ((buffer (process-buffer process))
-           (collections (process-get process 'bs-contacts-collections))
+           (collections
+            (process-get process 'bs-contacts-collections))
            (exit-status (process-exit-status process))
            (success (and (eq (process-status process) 'exit)
                          (zerop exit-status)))
@@ -942,20 +1058,23 @@ the initial YAML text."
         (setq bs-contacts--sync-process nil))
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
-          (let ((inhibit-read-only t))
-            (goto-char (point-max))
-            (insert
-             "\n"
-             (propertize
-              (if success
-                  (format "Contact sync succeeded: %s\n"
-                          (string-join collections ", "))
-                (format "Contact sync failed (status %s)%s.\n"
-                        exit-status
-                        (if diagnostic
-                            (format ": %s" diagnostic)
-                          "")))
-              'face (if success 'success 'error))))))
+          (save-excursion
+            (save-restriction
+              (widen)
+              (let ((inhibit-read-only t))
+                (goto-char (point-max))
+                (insert
+                 "\n"
+                 (propertize
+                  (if success
+                      (format "Contact sync succeeded: %s\n"
+                              (string-join collections ", "))
+                    (format "Contact sync failed (status %s)%s.\n"
+                            exit-status
+                            (if diagnostic
+                                (format ": %s" diagnostic)
+                              "")))
+                  'face (if success 'success 'error))))))))
       (if success
           (progn
             (bs-contacts--invalidate-cache)
@@ -979,12 +1098,14 @@ the initial YAML text."
 With non-nil FORCE, pass `--force-delete' to vdirsyncer.  An
 interactive prefix argument requests FORCE and requires an explicit
 confirmation before the process starts.  Programmatic callers may use
-`(bs-contacts-sync \='force)'.  This command synchronizes only
+`(bs-contacts-sync \\='force)'.  This command synchronizes only
 `bs-contacts-sync-collections', never calendar or undisclosed
 collections.  Return the new process."
   (interactive "P")
   (when (bs-contacts--sync-running-p)
-    (display-buffer (process-buffer bs-contacts--sync-process))
+    (when-let* ((buffer (process-buffer bs-contacts--sync-process)))
+      (when (buffer-live-p buffer)
+        (display-buffer buffer)))
     (user-error "Contact synchronization is already running"))
   (unless bs-contacts-sync-collections
     (user-error "No contact sync collections are configured"))
@@ -996,6 +1117,11 @@ collections.  Return the new process."
                 "Force deletion for contact collections %s? "
                 (string-join bs-contacts-sync-collections ", ")))))
     (user-error "Forced contact synchronization canceled"))
+  (when (bs-contacts--sync-running-p)
+    (when-let* ((buffer (process-buffer bs-contacts--sync-process)))
+      (when (buffer-live-p buffer)
+        (display-buffer buffer)))
+    (user-error "Contact synchronization is already running"))
   (let* ((collections
           (delete-dups (copy-sequence bs-contacts-sync-collections)))
          (command
@@ -1011,23 +1137,25 @@ collections.  Return the new process."
         (insert (format "Command: %S\n\n" command))
         (special-mode)))
     (condition-case error-data
-        (setq process
-              (make-process
-               :name "bs-contacts-sync"
-               :buffer buffer
-               :command command
-               :connection-type 'pipe
-               :coding 'utf-8-unix
-               :noquery t
-               :sentinel #'bs-contacts--sync-sentinel
-               :stderr buffer))
-      (file-missing
+        (let ((default-directory (bs-contacts--process-directory)))
+          (setq process
+                (make-process
+                 :name "bs-contacts-sync"
+                 :buffer buffer
+                 :command command
+                 :connection-type 'pipe
+                 :coding 'utf-8-unix
+                 :noquery t
+                 :sentinel #'bs-contacts--sync-sentinel)))
+      (file-error
        (user-error "Cannot run vdirsyncer command %s: %s"
                    bs-contacts-vdirsyncer-command
                    (error-message-string error-data))))
     (process-put process 'bs-contacts-collections collections)
     (setq bs-contacts--sync-process process)
-    (process-send-eof process)
+    (when (process-live-p process)
+      (ignore-errors
+        (process-send-eof process)))
     (display-buffer buffer)
     (message "Contact synchronization started: %s"
              (string-join collections ", "))
@@ -1045,8 +1173,14 @@ On failure, preserve the buffer and its contents for correction."
   (unless (derived-mode-p 'bs-contacts-edit-mode)
     (user-error "This is not a contact YAML edit buffer"))
   (when (bs-contacts--sync-running-p)
-    (user-error "Cannot submit contact changes while synchronization is running"))
-  (let ((operation bs-contacts--edit-operation)
+    (user-error
+     "Cannot submit contact changes while sync is running"))
+  (when (save-restriction
+          (widen)
+          (string-empty-p (string-trim (buffer-string))))
+    (user-error "Contact YAML buffer is empty"))
+  (let ((edit-buffer (current-buffer))
+        (operation bs-contacts--edit-operation)
         (addressbook-id bs-contacts--edit-addressbook)
         (uid bs-contacts--edit-uid)
         output)
@@ -1059,12 +1193,16 @@ On failure, preserve the buffer and its contents for correction."
                ('edit
                 (unless uid
                   (error "Contact edit buffer has no UID"))
-                (bs-contacts--khard-edit addressbook-id uid input-file))
+                (bs-contacts--khard-edit
+                 addressbook-id uid input-file))
                (_
-                (error "Unknown contact edit operation: %S" operation))))))
+                (error "Unknown contact edit operation: %S"
+                       operation))))))
     (bs-contacts--invalidate-cache)
-    (set-buffer-modified-p nil)
-    (kill-buffer (current-buffer))
+    (when (buffer-live-p edit-buffer)
+      (with-current-buffer edit-buffer
+        (set-buffer-modified-p nil))
+      (kill-buffer edit-buffer))
     (message "Khard contact %s succeeded%s"
              operation
              (if (string-empty-p (string-trim output))
@@ -1092,8 +1230,8 @@ the unsent YAML.  No local vCard file is changed."
 
 The target is the configured default writable address book.  This
 command reads a template but does not create a vCard until the user
-submits the buffer with `bs-contacts-edit-submit'.  Return the new edit
-buffer."
+submits the buffer with `bs-contacts-edit-submit'.  Return the new
+edit buffer."
   (interactive)
   (let ((addressbook-id (bs-contacts--default-addressbook-id)))
     (bs-contacts--ensure-writable-addressbook addressbook-id)
@@ -1104,11 +1242,13 @@ buffer."
      (bs-contacts--khard-template))))
 
 (defun bs-contacts--contact-writable-p (contact)
-  "Return non-nil when CONTACT belongs to the default writable address book."
+  "Return non-nil when CONTACT is in the default writable book."
   (let* ((addressbook-id (bs-contacts-contact-addressbook contact))
-         (addressbook (cdr (assoc addressbook-id bs-contacts-addressbooks)))
+         (addressbook
+          (cdr (assoc addressbook-id bs-contacts-addressbooks)))
          (default-id
-          (bs-contacts--metadata-get bs-contacts-default-addressbook 'id)))
+          (bs-contacts--metadata-get
+           bs-contacts-default-addressbook 'id)))
     (and addressbook
          (equal addressbook-id default-id)
          (not (bs-contacts--metadata-get addressbook 'readOnly)))))
@@ -1120,8 +1260,8 @@ buffer."
 Interactively, select a contact from the default writable address
 book.  CONTACT is located by its address book and UID, never by its
 display name.  This command only reads YAML; changes reach the local
-vCard when the user invokes `bs-contacts-edit-submit'.  Return the edit
-buffer."
+vCard when the user invokes `bs-contacts-edit-submit'.  Return the
+edit buffer."
   (interactive)
   (let* ((selected-contact
           (or contact
@@ -1137,7 +1277,8 @@ buffer."
       (if existing
           (progn
             (pop-to-buffer existing)
-            (message "Reusing existing edit buffer for contact %s" uid)
+            (message "Reusing existing edit buffer for contact %s"
+                     uid)
             existing)
         (bs-contacts--open-edit-buffer
          'edit
@@ -1156,7 +1297,8 @@ but does not run vdirsyncer or delete anything remotely.  Return
 non-nil only after a successful deletion."
   (interactive)
   (when (bs-contacts--sync-running-p)
-    (user-error "Cannot delete contacts while synchronization is running"))
+    (user-error
+     "Cannot delete contacts while synchronization is running"))
   (let* ((selected-contact
           (or contact
               (bs-contacts--select-contact
@@ -1173,7 +1315,8 @@ non-nil only after a successful deletion."
           (message "Contact deletion canceled")
           nil)
       (when (bs-contacts--sync-running-p)
-        (user-error "Cannot delete contacts while synchronization is running"))
+        (user-error
+         "Cannot delete contacts while synchronization is running"))
       (let ((output
              (bs-contacts--khard-remove addressbook-id uid)))
         (bs-contacts--invalidate-cache)
@@ -1223,7 +1366,8 @@ alone."
     (string-trim address))
    (t
     (let* ((parsed (mail-header-parse-address-lax address))
-           (email (if (consp parsed) (car parsed) parsed))
+           (raw-email (if (consp parsed) (car parsed) parsed))
+           (email (and (stringp raw-email) (string-trim raw-email)))
            (name (and (consp parsed)
                       (bs-contacts--trim-contact-name (cdr parsed)))))
       (cond
@@ -1236,11 +1380,12 @@ alone."
   "Return EMAIL's local part normalized for ignore-rule matching."
   (when (and (stringp email)
              (string-match "\\`\\([^@]+\\)@" email))
-    (let ((local-part (downcase (match-string 1 email))))
-      (car (split-string
-            (replace-regexp-in-string "[-_.]" "" local-part)
-            "\\+"
-            t)))))
+    (let* ((local-part (downcase (match-string 1 email)))
+           (before-plus (car (split-string local-part "\\+")))
+           (compact
+            (replace-regexp-in-string "[-_.]" "" before-plus)))
+      (unless (string-empty-p compact)
+        compact))))
 
 (defun bs-contacts-ignore-reasons (address)
   "Return an alist explaining why ADDRESS is hidden from completion.
@@ -1249,7 +1394,8 @@ Possible keys are `email-regexp', `local-part', and `display-name'.
 The associated value is respectively the matching complete-email
 regexp, compact local part, or normalized display name.  Return nil
 when ADDRESS is not ignored."
-  (let* ((parsed (and (stringp address)
+  (let* ((case-fold-search t)
+         (parsed (and (stringp address)
                       (mail-header-parse-address-lax address)))
          (email (if (consp parsed) (car parsed) parsed))
          (email (and (stringp email)
@@ -1262,18 +1408,21 @@ when ADDRESS is not ignored."
           (and email
                (cl-find-if
                 (lambda (regexp)
-                  (string-match-p regexp email))
+                  (and (stringp regexp)
+                       (string-match-p regexp email)))
                 bs-contacts-ignored-email-regexps))))
     (delq
      nil
      (list
       (and email-regexp (cons 'email-regexp email-regexp))
       (and local-part
+           (stringp bs-contacts-ignored-local-part-regexp)
            (string-match-p
             bs-contacts-ignored-local-part-regexp
             local-part)
            (cons 'local-part local-part))
       (and name
+           (stringp bs-contacts-ignored-display-name-regexp)
            (string-match-p
             bs-contacts-ignored-display-name-regexp
             name)
@@ -1297,7 +1446,8 @@ when ADDRESS is not ignored."
           (bs-contacts-contact-name contact))))
     (mapcar
      (lambda (email)
-       (let ((display (if name (mail-header-make-address name email) email)))
+       (let ((display
+              (if name (mail-header-make-address name email) email)))
          (bs-contacts-mail-candidate-create
           :email email
           :display display
@@ -1334,17 +1484,18 @@ when ADDRESS is not ignored."
     (nreverse candidates)))
 
 (defun bs-contacts--same-mail-history-p (history snapshot)
-  "Return non-nil when HISTORY and SNAPSHOT contain the same address keys."
+  "Return non-nil when HISTORY and SNAPSHOT have the same keys."
   (or (eq history snapshot)
       (and (hash-table-p history)
            (hash-table-p snapshot)
            (= (hash-table-count history) (hash-table-count snapshot))
            (let ((missing (make-symbol "missing")))
              (cl-loop for key being the hash-keys of history
-                      always (not (eq (gethash key snapshot missing) missing)))))))
+                      always (not (eq (gethash key snapshot missing)
+                                      missing)))))))
 
 (defun bs-contacts--mail-completion-set (mu4e-contacts-set contacts)
-  "Merge MU4E-CONTACTS-SET and CONTACTS into a cached completion table."
+  "Merge MU4E-CONTACTS-SET and CONTACTS into a cached table."
   (let ((filters (list bs-contacts-ignored-local-part-regexp
                        bs-contacts-ignored-display-name-regexp
                        bs-contacts-ignored-email-regexps)))
@@ -1352,16 +1503,22 @@ when ADDRESS is not ignored."
                  (equal contacts (car bs-contacts--mail-cache-key))
                  (equal filters (nth 2 bs-contacts--mail-cache-key))
                  (bs-contacts--same-mail-history-p
-                  mu4e-contacts-set (cadr bs-contacts--mail-cache-key)))
+                  mu4e-contacts-set
+                  (cadr bs-contacts--mail-cache-key)))
       (setq bs-contacts--mail-cache
-            (bs-contacts--build-mail-completion-set mu4e-contacts-set contacts)
+            (bs-contacts--build-mail-completion-set
+             mu4e-contacts-set contacts)
             bs-contacts--mail-cache-key
             (list (copy-tree contacts t)
                   (when (hash-table-p mu4e-contacts-set)
                     (copy-hash-table mu4e-contacts-set))
-                  (list (copy-sequence bs-contacts-ignored-local-part-regexp)
-                        (copy-sequence bs-contacts-ignored-display-name-regexp)
-                        (mapcar #'copy-sequence bs-contacts-ignored-email-regexps)))))
+                  (list
+                   (copy-sequence
+                    bs-contacts-ignored-local-part-regexp)
+                   (copy-sequence
+                    bs-contacts-ignored-display-name-regexp)
+                   (mapcar #'copy-sequence
+                           bs-contacts-ignored-email-regexps)))))
     bs-contacts--mail-cache))
 
 (defun bs-contacts-mail-completion-set (&optional mu4e-contacts-set)
@@ -1371,20 +1528,48 @@ The return value is a hash table compatible with
 `mu4e--contacts-set'.  Candidates are deduplicated by normalized email
 address.  Khard is authoritative: when both sources contain the same
 email, its cleaned display name replaces the mu4e history name.
-Automated-sender filters apply to both sources.  Reuse the merged table
-while the contact records, history contents and filters are unchanged."
-  (bs-contacts--mail-completion-set mu4e-contacts-set (bs-contacts--contacts)))
+Automated-sender filters apply to both sources.  Reuse the merged
+table while contacts, history, and filters are unchanged."
+  (bs-contacts--mail-completion-set
+   mu4e-contacts-set (bs-contacts--contacts)))
 
-(defun bs-contacts--build-mail-completion-set (mu4e-contacts-set contacts)
+(defun bs-contacts--display-has-name-p (display)
+  "Return non-nil when DISPLAY includes a display name."
+  (and (stringp display)
+       (not (string-match-p
+             "\\`<?[^[:space:]<>@]+@[^[:space:]<>@]+>?\\'"
+             display))))
+
+(defun bs-contacts--prefer-mail-candidate-p (candidate existing)
+  "Return non-nil when CANDIDATE should replace EXISTING."
+  (or (null existing)
+      (let* ((cand-display
+              (bs-contacts-mail-candidate-display candidate))
+             (prev-display
+              (bs-contacts-mail-candidate-display existing))
+             (cand-named
+              (bs-contacts--display-has-name-p cand-display))
+             (prev-named
+              (bs-contacts--display-has-name-p prev-display)))
+        (cond
+         ((and cand-named (not prev-named)) t)
+         ((and prev-named (not cand-named)) nil)
+         (t (string< cand-display prev-display))))))
+
+(defun bs-contacts--build-mail-completion-set
+    (mu4e-contacts-set contacts)
   "Build merged completions from MU4E-CONTACTS-SET and CONTACTS."
   (let ((by-email (make-hash-table :test #'equal))
         (completion-set (make-hash-table :test #'equal)))
     (dolist (candidate
              (bs-contacts--mu4e-mail-candidates mu4e-contacts-set))
-      (puthash (bs-contacts-mail-candidate-email candidate)
-               candidate
-               by-email))
-    (dolist (candidate (mapcan #'bs-contacts--contact-mail-candidates contacts))
+      (let* ((email (bs-contacts-mail-candidate-email candidate))
+             (existing (gethash email by-email)))
+        (when (bs-contacts--prefer-mail-candidate-p
+               candidate existing)
+          (puthash email candidate by-email))))
+    (dolist (candidate
+             (mapcan #'bs-contacts--contact-mail-candidates contacts))
       (when-let* ((display
                    (bs-contacts--completion-candidate
                     (bs-contacts-mail-candidate-display candidate)))
@@ -1393,7 +1578,14 @@ while the contact records, history contents and filters are unchanged."
                     (bs-contacts-mail-candidate-email candidate))))
         (setf (bs-contacts-mail-candidate-display candidate) display
               (bs-contacts-mail-candidate-email candidate) email)
-        (puthash email candidate by-email)))
+        (let ((existing (gethash email by-email)))
+          (when (or (null existing)
+                    (not (eq (bs-contacts-mail-candidate-source
+                              existing)
+                             'khard))
+                    (bs-contacts--prefer-mail-candidate-p
+                     candidate existing))
+            (puthash email candidate by-email)))))
     (maphash
      (lambda (_email candidate)
        (puthash (bs-contacts-mail-candidate-display candidate)
@@ -1414,7 +1606,8 @@ while the contact records, history contents and filters are unchanged."
 If the khard backend is unavailable or fails, report the problem and
 return cleaned mu4e history candidates instead."
   (condition-case error-data
-      (bs-contacts-mail-completion-set mu4e--contacts-set)
+      (bs-contacts-mail-completion-set
+       (and (boundp 'mu4e--contacts-set) mu4e--contacts-set))
     (error
      (message "Khard contacts unavailable; using mu4e history: %s"
               (error-message-string error-data))
@@ -1429,7 +1622,8 @@ Use cleaned contact candidates for the duration of the call."
       (funcall function str pred action)
     (let ((mu4e--contacts-set
            (or (bs-contacts--mu4e-completion-set)
-               mu4e--contacts-set)))
+               (and (boundp 'mu4e--contacts-set)
+                    mu4e--contacts-set))))
       (funcall function str pred action))))
 
 ;;;###autoload
