@@ -1,4 +1,4 @@
-;;; bs-picture.el --- Text drawing helpers  -*- lexical-binding:t -*-
+;;; bs-picture.el --- Text drawing helpers  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang
 
@@ -36,26 +36,35 @@
 (defun bs-picture-setup ()
   "Prepare fixed-pitch text drawing and save previous settings."
   (unless bs-picture--state
-    (setq bs-picture--state
-          (list (local-variable-p 'auto-fill-function)
-                auto-fill-function
-                visual-line-mode
-                (face-remap-add-relative 'default 'fixed-pitch)))
-    (setq-local auto-fill-function nil)
-    (when visual-line-mode
-      (visual-line-mode -1)
-      ;; Disabling wrapping restores its old value of this variable.
-      (setq-local truncate-lines t))))
+    (let ((auto-fill-local (local-variable-p 'auto-fill-function))
+          (auto-fill auto-fill-function)
+          (wrap visual-line-mode)
+          (face (face-remap-add-relative 'default 'fixed-pitch))
+          trunc-local
+          trunc-val)
+      (setq-local auto-fill-function nil)
+      (when wrap
+        (visual-line-mode -1)
+        (setq trunc-local (local-variable-p 'truncate-lines)
+              trunc-val truncate-lines)
+        ;; Disabling wrapping restores its old value of this variable.
+        (setq-local truncate-lines t))
+      (setq bs-picture--state
+            (list auto-fill-local auto-fill wrap face
+                  trunc-local trunc-val)))))
 
 ;;;###autoload
 (defun bs-picture-restore ()
   "Restore filling, wrapping and faces saved before drawing."
   (when bs-picture--state
-    (pcase-let ((`(,local ,fill ,wrap ,face)
+    (pcase-let ((`(,local ,fill ,wrap ,face ,trunc-local ,trunc-val)
                  bs-picture--state))
       (setq bs-picture--state nil)
       (face-remap-remove-relative face)
       (when wrap
+        (if trunc-local
+            (setq-local truncate-lines trunc-val)
+          (kill-local-variable 'truncate-lines))
         (visual-line-mode 1))
       (if local
           (setq-local auto-fill-function fill)
