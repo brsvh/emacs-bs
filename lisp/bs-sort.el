@@ -1,4 +1,4 @@
-;;; bs-sort.el --- Line sorting helpers  -*- lexical-binding:t -*-
+;;; bs-sort.el --- Line sorting helpers  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang
 
@@ -31,39 +31,81 @@
 (require 'sort)
 (require 'transient)
 
+(defvar bs-sort--active-markers nil
+  "Markers currently held by an active `bs-sort-menu' invocation.")
+
+(defun bs-sort--detach-markers ()
+  "Detach all markers recorded in `bs-sort--active-markers'."
+  (dolist (marker bs-sort--active-markers)
+    (when (markerp marker)
+      (set-marker marker nil)))
+  (setq bs-sort--active-markers nil))
+
+(defun bs-sort--cleanup-on-exit ()
+  "Detach `bs-sort-menu' scope markers when the menu exits."
+  (unless (or (and transient--prefix
+                   (eq (oref transient--prefix command)
+                       'bs-sort-menu))
+              (assq 'bs-sort-menu transient--stack))
+    (bs-sort--detach-markers)
+    (remove-hook 'transient-exit-hook #'bs-sort--cleanup-on-exit)))
+
+(defun bs-sort--check-complete-lines (begin end)
+  "Signal `user-error' unless BEGIN through END spans complete lines."
+  (let ((beg (min begin end))
+        (end (max begin end)))
+    (unless (and (save-excursion (goto-char beg) (bolp))
+                 (save-excursion
+                   (goto-char end) (or (bolp) (eobp))))
+      (user-error "Select complete lines to sort"))))
+
 (defun bs-sort--region (begin end natural ignore-case reverse)
   "Sort complete lines from BEGIN to END.
 Use natural/version order when NATURAL is non-nil, otherwise lexical
 order.  IGNORE-CASE folds case; REVERSE selects descending order."
-  (unless (and (save-excursion (goto-char begin) (bolp))
-               (save-excursion
-                 (goto-char end) (or (bolp) (eobp))))
-    (user-error "Select complete lines to sort"))
-  (save-excursion
-    (save-restriction
-      (narrow-to-region begin end)
-      (goto-char (point-min))
-      (sort-subr
-       reverse #'forward-line #'end-of-line
-       (lambda ()
-         (let ((key (buffer-substring-no-properties
-                     (point) (line-end-position))))
-           (if ignore-case (downcase key) key)))
-       nil
-       (if natural #'string-version-lessp #'string-lessp)))))
+  (let ((begin (min begin end))
+        (end (max begin end))
+        (inhibit-field-text-motion t))
+    (bs-sort--check-complete-lines begin end)
+    (save-excursion
+      (save-restriction
+        (narrow-to-region begin end)
+        (goto-char (point-min))
+        (sort-subr
+         reverse #'forward-line #'end-of-line
+         (lambda ()
+           (let ((key (buffer-substring-no-properties
+                       (point) (line-end-position))))
+             (if ignore-case (downcase key) key)))
+         nil
+         (if natural #'string-version-lessp #'string-lessp))))))
 
 (defun bs-sort--apply (natural)
   "Sort the menu's saved region, using natural order if NATURAL."
+  (unless (and transient-current-prefix
+               (eq (oref transient-current-prefix command)
+                   'bs-sort-menu)
+               (consp (oref transient-current-prefix scope)))
+    (user-error "Invoke this command from `bs-sort-menu'"))
   (pcase-let* ((`(,begin . ,end)
                 (oref transient-current-prefix scope))
-               (buffer (marker-buffer begin))
+               (buffer (and (markerp begin) (marker-buffer begin)))
                (args (transient-args 'bs-sort-menu)))
-    (unless buffer
-      (user-error "The source buffer was closed"))
-    (with-current-buffer buffer
-      (bs-sort--region begin end natural
-                       (member "--ignore-case" args)
-                       (member "--reverse" args)))))
+    (unwind-protect
+        (progn
+          (unless (and (buffer-live-p buffer)
+                       (markerp end)
+                       (eq (marker-buffer end) buffer))
+            (user-error "The source buffer was closed"))
+          (with-current-buffer buffer
+            (barf-if-buffer-read-only)
+            (bs-sort--region (marker-position begin)
+                             (marker-position end)
+                             natural
+                             (member "--ignore-case" args)
+                             (member "--reverse" args))))
+      (when (markerp begin) (set-marker begin nil))
+      (when (markerp end) (set-marker end nil)))))
 
 (defun bs-sort--lexical ()
   "Sort the menu's saved region in lexical order."
@@ -87,17 +129,22 @@ A prefix argument or non-nil REVERSE selects descending order."
  bs-sort-menu (begin end)
  "Choose sorting options for complete lines from BEGIN to END.
 Options apply only to this invocation."
+ :init-value (lambda (obj) (oset obj value nil))
  [["Options for this operation"
    ("-i" "Ignore case" "--ignore-case")
    ("-r" "Descending" "--reverse")]
   ["Sort selected lines"
    ("l" "Lexical" bs-sort--lexical)
    ("v" "Natural / version" bs-sort--natural)]]
- (interactive "r")
- (transient-setup 'bs-sort-menu nil nil
-                  :scope (cons (copy-marker begin)
-                               (copy-marker end t))
-                  :value nil))
+ (interactive "*r")
+ (bs-sort--check-complete-lines begin end)
+ (bs-sort--detach-markers)
+ (let ((beg-marker (copy-marker (min begin end)))
+       (end-marker (copy-marker (max begin end) t)))
+   (setq bs-sort--active-markers (list beg-marker end-marker))
+   (add-hook 'transient-exit-hook #'bs-sort--cleanup-on-exit)
+   (transient-setup 'bs-sort-menu nil nil
+                    :scope (cons beg-marker end-marker))))
 
 (provide 'bs-sort)
 ;;; bs-sort.el ends here
