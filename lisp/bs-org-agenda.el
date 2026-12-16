@@ -1541,9 +1541,6 @@ without U+200B/U+200C sentinels keep native inline graphs."
             (set-marker beg nil)
             (set-marker end nil)))))))
 
-(advice-add 'org-habit-insert-consistency-graphs
-            :around #'bs-org-agenda--suppress-inline-habits)
-
 (defun bs-org-agenda--preserve-block-separators (&rest _)
   "Keep `bs-org-agenda-block-separator' spans visible after hiding."
   (when (text-property-any (point-min) (point-max)
@@ -1594,9 +1591,8 @@ without U+200B/U+200C sentinels keep native inline graphs."
                            '(invisible nil org-filter-type nil))))))))
               (setq pos end))))))))
 
-;;;###autoload
-(defun bs-org-agenda-align-columns ()
-  "Align `*Org Agenda*' rows on the grid and add breathing room."
+(defun bs-org-agenda--install-advices ()
+  "Install `org-agenda' advice required by `bs-org-agenda'."
   (unless (advice-member-p #'bs-org-agenda--suppress-inline-habits
                            'org-habit-insert-consistency-graphs)
     (advice-add 'org-habit-insert-consistency-graphs
@@ -1612,7 +1608,12 @@ without U+200B/U+200C sentinels keep native inline graphs."
   (unless (advice-member-p #'bs-org-agenda--preserve-block-separators
                            'org-super-agenda--hide-or-show-groups)
     (advice-add 'org-super-agenda--hide-or-show-groups
-                :after #'bs-org-agenda--preserve-block-separators))
+                :after #'bs-org-agenda--preserve-block-separators)))
+
+;;;###autoload
+(defun bs-org-agenda-align-columns ()
+  "Align `*Org Agenda*' rows on the grid and add breathing room."
+  (bs-org-agenda--install-advices)
   (setq-local truncate-lines t
               line-spacing bs-org-agenda-line-spacing)
   (let* ((inhibit-read-only t)
@@ -1649,6 +1650,15 @@ without U+200B/U+200C sentinels keep native inline graphs."
                  (eq (window-buffer win) (current-buffer))
                  (eq (window-parameter win 'window-side) 'bottom))
         (bs-org-agenda-fit-bottom-window win)))))
+
+;;;###autoload
+(defun bs-org-agenda-setup ()
+  "Enable `bs-org-agenda' grid alignment hooks and advice.
+Add `bs-org-agenda-align-columns' to `org-agenda-finalize-hook' and
+install the supporting advice idempotently."
+  (interactive)
+  (bs-org-agenda--install-advices)
+  (add-hook 'org-agenda-finalize-hook #'bs-org-agenda-align-columns))
 
 (defun bs-org-agenda--active-span ()
   "Return the active agenda span from `org-agenda-buffer'."
