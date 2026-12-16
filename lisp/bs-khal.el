@@ -36,7 +36,8 @@
 (require 'org-capture)
 (require 'subr-x)
 
-(declare-function calfw-refresh-calendar-buffer "calfw" (&optional no-resize))
+(declare-function calfw-refresh-calendar-buffer "calfw"
+                  (&optional no-resize))
 (declare-function org-agenda-redo "org-agenda" (&optional all))
 
 (defgroup bs-khal nil
@@ -98,11 +99,15 @@ file changed or the local date advanced."
   "Import into a temporary file and publish only after khal succeeds.
 This function runs in the background Emacs process.  Signal an error
 when khal fails, even if Khalel would only print a warning."
-  (let* ((target (file-truename (expand-file-name khalel-import-org-file)))
+  (let* ((target (file-truename
+                  (expand-file-name khalel-import-org-file)))
+         (target-directory (file-name-directory target))
          (temporary-file
-          (make-temp-file
-           (expand-file-name ".bs-khal-" (file-name-directory target))
-           nil ".org"))
+          (progn
+            (make-directory target-directory t)
+            (make-temp-file
+             (expand-file-name ".bs-khal-" target-directory)
+             nil ".org")))
          (program (or khalel-khal-command (executable-find "khal")))
          (original-call-process (symbol-function 'call-process))
          checked
@@ -114,34 +119,37 @@ when khal fails, even if Khalel would only print a warning."
                 (current-prefix-arg nil)
                 (make-backup-files nil))
             (cl-letf
-             (((symbol-function 'call-process)
-               (lambda (command infile destination display &rest arguments)
-                 (let ((stderr-file (and (listp destination)
-                                         (cadr destination)))
-                       status)
-                   (when (and (equal command program)
-                              (stringp stderr-file))
-                     (push stderr-file error-files))
-                   ;; Khalel can pass the configuration option as a pair.
-                   (setq status
-                         (apply original-call-process command infile
-                                destination display
-                                (if (equal command program)
-                                    (flatten-tree arguments)
-                                  arguments)))
-                   (when (equal command program)
-                     (setq checked t)
-                     (unless (and (integerp status) (zerop status))
-                       (error "Khal import failed (status %s): %s"
-                              status
-                              (if (and (stringp stderr-file)
-                                       (file-readable-p stderr-file))
-                                  (with-temp-buffer
-                                    (insert-file-contents stderr-file)
-                                    (string-trim (buffer-string)))
-                                "no diagnostic output"))))
-                   status))))
-             (khalel-import-events)))
+                (((symbol-function 'call-process)
+                  (lambda (command &optional infile destination
+                                   display &rest arguments)
+                    (let ((stderr-file (and (listp destination)
+                                            (cadr destination)))
+                          status)
+                      (when (and (equal command program)
+                                 (stringp stderr-file))
+                        (push stderr-file error-files))
+                      ;; Khalel can pass config as a list pair.
+                      (setq status
+                            (apply original-call-process command
+                                   infile destination display
+                                   (if (equal command program)
+                                       (flatten-tree arguments)
+                                     arguments)))
+                      (when (equal command program)
+                        (setq checked t)
+                        (unless (and (integerp status) (zerop status))
+                          (error "Khal import failed (status %s): %s"
+                                 status
+                                 (if (and (stringp stderr-file)
+                                          (file-readable-p
+                                           stderr-file))
+                                     (with-temp-buffer
+                                       (insert-file-contents
+                                        stderr-file)
+                                       (string-trim (buffer-string)))
+                                   "no diagnostic output"))))
+                      status))))
+              (khalel-import-events)))
           (unless checked
             (error "Khalel did not run the configured khal command"))
           (when-let* ((modes (file-modes target)))
@@ -159,24 +167,28 @@ when khal fails, even if Khalel would only print a warning."
   "Return the form evaluated by the background Emacs process."
   `(progn
      (require 'bs-khal)
-     (setq khalel-import-end-date ,khalel-import-end-date
-           khalel-import-format ,khalel-import-format
-           khalel-import-org-file ,khalel-import-org-file
+     (setq khalel-import-end-date ',khalel-import-end-date
+           khalel-import-format ',khalel-import-format
+           khalel-import-org-file ',khalel-import-org-file
            khalel-import-org-file-confirm-overwrite nil
-           khalel-import-org-file-header ,khalel-import-org-file-header
+           khalel-import-org-file-header
+           ',khalel-import-org-file-header
            khalel-import-org-file-read-only
-           ,khalel-import-org-file-read-only
-           khalel-import-start-date ,khalel-import-start-date
-           khalel-khal-command ,khalel-khal-command
-           khalel-khal-config ,khalel-khal-config)
+           ',khalel-import-org-file-read-only
+           khalel-import-start-date ',khalel-import-start-date
+           khalel-khal-command ',khalel-khal-command
+           khalel-khal-config ',khalel-khal-config)
      (bs-khal--worker-import)))
 
 (defun bs-khal--worker-command ()
   "Return the command used for the background import process."
   (let ((library (or (locate-library "khalel")
                      (error "Cannot locate the Khalel library")))
-        (worker-library (or (locate-library "bs-khal")
-                            (error "Cannot locate the calendar worker"))))
+        (worker-library
+         (or (locate-library "bs-khal")
+             (error "Cannot locate the calendar worker")))
+        (print-length nil)
+        (print-level nil))
     (list (bs-khal--emacs-program)
           "--batch"
           "--no-init-file"
@@ -189,14 +201,18 @@ when khal fails, even if Khalel would only print a warning."
 
 (defun bs-khal--source-state ()
   "Return a digest of the calendar sources and local date."
-  (let (files)
+  (let ((case-fold-search t)
+        (print-length nil)
+        (print-level nil)
+        files)
     (dolist (directory bs-khal-calendar-directories)
-      (when (file-directory-p directory)
-        (setq files
-              (nconc files
-                     (ignore-errors
-                       (directory-files-recursively
-                        directory "\\.ics\\'"))))))
+      (let ((expanded (expand-file-name directory)))
+        (when (file-directory-p expanded)
+          (setq files
+                (nconc files
+                       (ignore-errors
+                         (directory-files-recursively
+                          expanded "\\.ics\\'")))))))
     (secure-hash
      'sha256
      (prin1-to-string
@@ -205,7 +221,8 @@ when khal fails, even if Khalel would only print a warning."
        (format-time-string "%Y-%m-%d")
        (list khalel-import-start-date khalel-import-end-date
              khalel-import-format khalel-import-org-file
-             khalel-import-org-file-header khalel-import-org-file-read-only
+             khalel-import-org-file-header
+             khalel-import-org-file-read-only
              khalel-khal-command khalel-khal-config)
        (delq
         nil
@@ -229,57 +246,100 @@ when khal fails, even if Khalel would only print a warning."
 
 (defun bs-khal--write-import-state (state)
   "Persist successful import STATE."
-  (make-directory (file-name-directory bs-khal-import-state-file) t)
-  (with-temp-file bs-khal-import-state-file
-    (prin1 state (current-buffer))))
+  (when-let* ((dir (file-name-directory
+                    (expand-file-name bs-khal-import-state-file))))
+    (make-directory dir t))
+  (let ((print-length nil)
+        (print-level nil))
+    (with-temp-file bs-khal-import-state-file
+      (prin1 state (current-buffer)))))
 
 (defun bs-khal--refresh-buffers ()
   "Refresh buffers that display the imported calendar data."
-  (when-let* ((buffer (find-buffer-visiting
-                       khalel-import-org-file)))
+  (when-let* ((file (and (stringp khalel-import-org-file)
+                         khalel-import-org-file))
+              (buffer (find-buffer-visiting file)))
     (with-current-buffer buffer
       (revert-buffer :ignore-auto :noconfirm)))
   (dolist (buffer (buffer-list))
-    (with-current-buffer buffer
-      (cond
-       ((derived-mode-p 'org-agenda-mode)
-        (with-demoted-errors "Could not refresh Org Agenda: %S"
-          (org-agenda-redo)))
-       ((derived-mode-p 'calfw-calendar-mode)
-        (with-demoted-errors "Could not refresh calfw: %S"
-          (calfw-refresh-calendar-buffer)))))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (cond
+         ((derived-mode-p 'org-agenda-mode)
+          (with-demoted-errors "Could not refresh Org Agenda: %S"
+            (let ((current-prefix-arg nil))
+              (org-agenda-redo))))
+         ((derived-mode-p 'calfw-calendar-mode)
+          (with-demoted-errors "Could not refresh calfw: %S"
+            (if-let* ((window (get-buffer-window buffer t)))
+                (with-selected-window window
+                  (calfw-refresh-calendar-buffer))
+              (calfw-refresh-calendar-buffer t)))))))))
 
 (defun bs-khal--import-sentinel (process _event)
   "Handle completion of background import PROCESS."
   (when (memq (process-status process) '(exit signal))
-    (let ((buffer (process-buffer process))
-          (pending bs-khal--import-pending)
-          (source-state bs-khal--import-source-state)
-          (success (and (eq (process-status process) 'exit)
-                        (zerop (process-exit-status process)))))
-      (setq bs-khal--import-pending nil
-            bs-khal--import-process nil
-            bs-khal--import-source-state nil)
+    (let* ((buffer (process-buffer process))
+           (current (eq process bs-khal--import-process))
+           (pending (and current bs-khal--import-pending))
+           (source-state (and current bs-khal--import-source-state))
+           (success (and (eq (process-status process) 'exit)
+                         (zerop (process-exit-status process)))))
+      (when current
+        (setq bs-khal--import-pending nil
+              bs-khal--import-process nil
+              bs-khal--import-source-state nil))
       (if success
           (progn
-            (setq bs-khal--last-import-state source-state)
-            (with-demoted-errors "Could not persist calendar state: %S"
-              (bs-khal--write-import-state source-state))
-            (with-demoted-errors "Could not refresh calendar buffers: %S"
-              (bs-khal--refresh-buffers))
-            (when (buffer-live-p buffer)
+            (when source-state
+              (setq bs-khal--last-import-state source-state)
+              (with-demoted-errors
+                  "Could not persist calendar state: %S"
+                (bs-khal--write-import-state source-state)))
+            (when (and current
+                       (buffer-live-p buffer)
+                       (not (process-live-p
+                             (get-buffer-process buffer))))
               (kill-buffer buffer))
+            (with-demoted-errors
+                "Could not refresh calendar buffers: %S"
+              (bs-khal--refresh-buffers))
             (message "Calendar import finished")
             (when pending
               (bs-khal-import-events)))
-        (display-warning
-         'bs-khal
-         (format "Calendar import failed with status %d; see %s"
-                 (process-exit-status process)
-                 (if (buffer-live-p buffer)
-                     (buffer-name buffer)
-                   bs-khal-import-buffer-name))
-         :error)))))
+        (let ((failure-detail
+               (when (and pending (buffer-live-p buffer))
+                 (with-current-buffer buffer
+                   (let ((text (string-trim (buffer-string))))
+                     (unless (string-empty-p text)
+                       text))))))
+          (display-warning
+           'bs-khal
+           (if failure-detail
+               (format (concat "Calendar import failed with status %d"
+                               " (%s); starting queued import")
+                       (process-exit-status process)
+                       failure-detail)
+             (format "Calendar import failed with status %d; see %s"
+                     (process-exit-status process)
+                     (if (buffer-live-p buffer)
+                         (buffer-name buffer)
+                       bs-khal-import-buffer-name)))
+           :error)
+          (when pending
+            (bs-khal-import-events)))))))
+
+(defun bs-khal--process-directory ()
+  "Return an existing local directory for spawning imports."
+  (cond
+   ((and (stringp default-directory)
+         (not (file-remote-p default-directory))
+         (file-directory-p default-directory))
+    default-directory)
+   ((and (stringp temporary-file-directory)
+         (file-directory-p temporary-file-directory))
+    temporary-file-directory)
+   (t "/")))
 
 ;;;###autoload
 (defun bs-khal-import-events ()
@@ -291,31 +351,40 @@ that changes which arrive during the current run are not lost."
   (if (process-live-p bs-khal--import-process)
       (progn
         (setq bs-khal--import-pending t)
-        (message "Calendar import already running; queued another import"))
-    (let ((buffer (get-buffer-create bs-khal-import-buffer-name)))
-      (with-current-buffer buffer
-        (erase-buffer))
-      (setq bs-khal--import-source-state (bs-khal--source-state)
-            bs-khal--import-process
-            (make-process
-             :name "bs-khal-import"
-             :buffer buffer
-             :command (bs-khal--worker-command)
-             :connection-type 'pipe
-             :noquery t
-             :sentinel #'bs-khal--import-sentinel
-             :stderr buffer))
+        (message
+         "Calendar import already running; queued another import"))
+    (let* ((default-directory (bs-khal--process-directory))
+           (source-state (bs-khal--source-state))
+           (command (bs-khal--worker-command))
+           (buffer (get-buffer-create bs-khal-import-buffer-name))
+           (process
+            (progn
+              (with-current-buffer buffer
+                (let ((inhibit-read-only t))
+                  (erase-buffer)))
+              (make-process
+               :name "bs-khal-import"
+               :buffer buffer
+               :command command
+               :connection-type 'pipe
+               :noquery t
+               :sentinel #'bs-khal--import-sentinel))))
+      (setq bs-khal--import-source-state source-state
+            bs-khal--import-process process)
       (message "Calendar import started in the background")))
   bs-khal--import-process)
 
 (defun bs-khal--import-if-changed ()
   "Import calendar events when their source state changed."
-  (when bs-khal-calendar-directories
+  (when (and bs-khal-calendar-directories
+             (stringp khalel-import-org-file))
     (let ((source-state (bs-khal--source-state)))
       (when (if (process-live-p bs-khal--import-process)
-                (not (equal source-state bs-khal--import-source-state))
+                (not (equal source-state
+                            bs-khal--import-source-state))
               (or (not (file-readable-p khalel-import-org-file))
-                  (not (equal source-state bs-khal--last-import-state))))
+                  (not (equal source-state
+                              bs-khal--last-import-state))))
         (bs-khal-import-events)))))
 
 (defun bs-khal--setup-import-check-timer ()
@@ -349,8 +418,9 @@ Return SUCCESS unchanged for the advised Khalel function."
 (defun bs-khal--command-p (process program subcommand)
   "Return non-nil when PROCESS runs PROGRAM with SUBCOMMAND."
   (let ((command (process-command process)))
-    (and command
-         program
+    (and (consp command)
+         (stringp (car command))
+         (stringp program)
          (string=
           (file-name-nondirectory (car command))
           (file-name-nondirectory program))
@@ -361,9 +431,10 @@ Return SUCCESS unchanged for the advised Khalel function."
   (when (and (eq (process-status process) 'exit)
              (zerop (process-exit-status process))
              (or (bs-khal--command-p
-                  process khalel-khal-command "edit")
+                  process (or khalel-khal-command "khal") "edit")
                  (bs-khal--command-p
-                  process khalel-vdirsyncer-command "sync")))
+                  process (or khalel-vdirsyncer-command "vdirsyncer")
+                  "sync")))
     (bs-khal-import-events)))
 
 ;;;###autoload
