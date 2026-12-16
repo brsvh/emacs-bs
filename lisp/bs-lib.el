@@ -33,22 +33,21 @@
 ;;;###autoload
 (defun bs-path (&rest segments)
   "Join SEGMENTS to a path."
-  (let (file-name-handler-alist path)
-    (setq path
-          (expand-file-name (if (cdr segments)
-                                (apply #'file-name-concat segments)
-                              (car segments))))
-    (if (file-name-absolute-p (car segments))
+  (let* (file-name-handler-alist
+         (joined (apply #'file-name-concat segments))
+         (path (expand-file-name joined)))
+    (if (file-name-absolute-p joined)
         path
       (file-relative-name path))))
 
 ;;;###autoload
 (defun bs-path* (&rest segments)
-  "Join SEGMENTS to a path, ensure it is exists."
+  "Join SEGMENTS to a path, ensuring its directory exists."
   (let ((path (apply #'bs-path segments)) directory)
     (if (file-directory-p path)
         (setq directory path)
-      (setq directory (or (file-name-directory path) default-directory)))
+      (setq directory
+            (or (file-name-directory path) default-directory)))
     (make-directory directory 'parents)
     path))
 
@@ -72,7 +71,7 @@ DEFAULT-VALUE."
 
 ;;;###autoload
 (defun bs-call-in-new-frame (function &rest arguments)
-  "Create a frame in this Emacs session and call FUNCTION with ARGUMENTS.
+  "Create a frame and call FUNCTION with ARGUMENTS in it.
 Select and focus the new frame after FUNCTION returns.  Delete the
 frame when FUNCTION exits nonlocally."
   (let ((frame (make-frame))
@@ -81,7 +80,8 @@ frame when FUNCTION exits nonlocally."
         (prog1
             (with-selected-frame frame
               (apply function arguments))
-          (select-frame-set-input-focus frame)
+          (when (frame-live-p frame)
+            (select-frame-set-input-focus frame))
           (setq completed t))
       (unless completed
         (when (frame-live-p frame)
@@ -90,8 +90,10 @@ frame when FUNCTION exits nonlocally."
 ;;;###autoload
 (defun bs-silence-message (func &rest args)
   "Run FUNC with ARGS, silencing all messages."
-  (cl-letf (((symbol-function #'message) #'ignore))
-    (apply func args)))
+  (let ((inhibit-message t)
+        (message-log-max nil))
+    (cl-letf (((symbol-function #'message) #'ignore))
+      (apply func args))))
 
 (provide 'bs-lib)
 ;;; bs-lib.el ends here
