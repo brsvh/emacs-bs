@@ -1,4 +1,4 @@
-;;; bs-edit-indirect.el --- Indirect editing helpers  -*- lexical-binding:t -*-
+;;; bs-edit-indirect.el --- Indirect editing helpers  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang
 
@@ -28,7 +28,9 @@
 
 ;;; Code:
 
+(require 'cl-lib)
 (require 'edit-indirect)
+(require 'subr-x)
 (require 'treesit)
 
 (declare-function markdown-ts--code-block-language-mode
@@ -38,36 +40,53 @@
 (defvar markdown-ts-default-code-block-mode)
 
 (defun bs-edit-indirect--markdown-ts-code-block ()
-  "Edit the fenced Tree-sitter Markdown code block at point indirectly."
+  "Edit the Tree-sitter Markdown fenced code block at point."
+  (unless (treesit-ready-p 'markdown t)
+    (user-error "Tree-sitter Markdown parser is unavailable"))
   (let* ((root (treesit-buffer-root-node 'markdown))
          (capture
-          (car (treesit-query-capture
-                root '((fenced_code_block) @block)
-                (point) (min (1+ (point)) (point-max)))))
+          (car (last (treesit-query-capture
+                      root '((fenced_code_block) @block)
+                      (point) (min (1+ (point)) (point-max))))))
          (block (cdr capture)))
     (unless block
       (user-error "Point is not in a fenced Markdown code block"))
-    (let* ((last-child (treesit-node-child block -1 'named))
-           (beg (save-excursion
-                  (goto-char (treesit-node-start block))
-                  (forward-line 1)
-                  (point)))
-           (end (if (and last-child
-                         (equal (treesit-node-type last-child)
-                                "fenced_code_block_delimiter"))
-                    (treesit-node-start last-child)
-                  (treesit-node-end block)))
-           (language-node
-            (treesit-search-subtree block "\\`language\\'"))
-           (mode
-            (or (and language-node
-                     (markdown-ts--code-block-language-mode
-                      (intern (treesit-node-text language-node t))))
-                markdown-ts-default-code-block-mode))
-           (edit-indirect-guess-mode-function
-            (lambda (_parent-buffer _beg _end)
-              (funcall mode))))
-      (edit-indirect-region beg end t))))
+    (let* ((block-start (treesit-node-start block))
+           (block-end (treesit-node-end block)))
+      (when (or (< block-start (point-min))
+                (> block-end (point-max)))
+        (user-error
+         "Markdown code block extends outside narrowed region"))
+      (let* ((last-child (treesit-node-child block -1 'named))
+             (beg (save-excursion
+                    (goto-char block-start)
+                    (forward-line 1)
+                    (min (point) block-end)))
+             (end (if (and last-child
+                           (equal (treesit-node-type last-child)
+                                  "fenced_code_block_delimiter")
+                           (>= (treesit-node-start last-child) beg))
+                      (save-excursion
+                        (goto-char (treesit-node-start last-child))
+                        (max beg (line-beginning-position)))
+                    block-end))
+             (language-node
+              (treesit-search-subtree block "\\`language\\'"))
+             (language-text
+              (and language-node
+                   (string-trim (treesit-node-text language-node t))))
+             (mode
+              (or (and language-text
+                       (not (string-empty-p language-text))
+                       (markdown-ts--code-block-language-mode
+                        (intern language-text)))
+                  (and (boundp 'markdown-ts-default-code-block-mode)
+                       markdown-ts-default-code-block-mode)
+                  #'fundamental-mode))
+             (edit-indirect-guess-mode-function
+              (lambda (_parent-buffer _beg _end)
+                (funcall mode))))
+        (edit-indirect-region beg end t)))))
 
 ;;;###autoload
 (defun bs-edit-indirect-markdown-code-block ()
@@ -100,32 +119,122 @@
           (setq end (max beg (1- line-beg))))))
     (cons beg end)))
 
+(defun bs-edit-indirect--nix-mode-literal-string-bounds ()
+  "Return inner (BEG . END) bounds of the Nix literal string at point.
+Scan Nix lexical structure directly within the accessible buffer so
+nested interpolations, escapes, and comments are handled accurately."
+  (let ((case-fold-search nil)
+        (target (point))
+        (stack nil)
+        (best nil))
+    (save-excursion
+      (goto-char (point-min))
+      (while (not (eobp))
+        (pcase (car stack)
+          (`(indented . ,start)
+           (if (re-search-forward "''\\|\\$\\$\\|\\${" nil 'move)
+               (pcase (match-string 0)
+                 ("${" (push 'interp stack))
+                 ("$$" nil)
+                 ("''"
+                  (let ((after (point)))
+                    (cond
+                     ((eq (char-after after) ?')
+                      (forward-char 1))
+                     ((eq (char-after after) ?$)
+                      (forward-char 1))
+                     ((eq (char-after after) ?\\)
+                      (forward-char
+                       (if (< (1+ after) (point-max)) 2 1)))
+                     (t
+                      (pop stack)
+                      (when (and (<= start target)
+                                 (< target after)
+                                 (or (null best)
+                                     (> start (car best))))
+                        (setq best (cons start after))))))))
+             (goto-char (point-max))))
+          ('dquote
+           (if (re-search-forward
+                "\\\\\\(?:.\\|\n\\)\\|\"\\|\\$\\$\\|\\${" nil 'move)
+               (pcase (match-string 0)
+                 ("\"" (pop stack))
+                 ("${" (push 'interp stack)))
+             (goto-char (point-max))))
+          (_
+           (if (re-search-forward
+                (concat "[a-zA-Z_][a-zA-Z0-9_'-]*\\|"
+                        "#\\|/\\*\\|''\\|\"\\|{\\|}")
+                nil 'move)
+               (pcase (match-string 0)
+                 ("#" (forward-line 1))
+                 ("/*"
+                  (unless (search-forward "*/" nil 'move)
+                    (goto-char (point-max))))
+                 ("''"
+                  (push (cons 'indented (match-beginning 0)) stack))
+                 ("\""
+                  (push 'dquote stack))
+                 ("{"
+                  (push 'brace stack))
+                 ("}"
+                  (when (memq (car stack) '(brace interp))
+                    (pop stack))))
+             (goto-char (point-max)))))))
+    (cond
+     (best
+      (cons (+ (car best) 2) (- (cdr best) 2)))
+     ((cl-some (lambda (frame)
+                 (and (consp frame)
+                      (eq (car frame) 'indented)
+                      (<= (cdr frame) target)))
+               stack)
+      (user-error "Nix literal string is not closed"))
+     (t nil))))
+
 ;;;###autoload
 (defun bs-edit-indirect-nix-literal-string ()
   "Edit the Nix literal string at point indirectly."
   (interactive)
   (let ((bounds
          (if (derived-mode-p 'nix-ts-mode)
-             (when-let* ((capture
-                          (car (treesit-query-capture
-                                (treesit-buffer-root-node 'nix)
-                                '((indented_string_expression) @string)
-                                (point)
-                                (min (1+ (point)) (point-max)))))
-                         (node (cdr capture)))
-               (cons (+ (treesit-node-start node) 2)
-                     (- (treesit-node-end node) 2)))
-           (let* ((state (syntax-ppss))
-                  (start (nth 8 state)))
-             (when (and (nth 3 state)
-                        start
-                        (save-excursion
-                          (goto-char start)
-                          (looking-at-p "''")))
-               (save-excursion
-                 (goto-char start)
-                 (forward-sexp)
-                 (cons (+ start 2) (- (point) 2))))))))
+             (progn
+               (unless (treesit-ready-p 'nix t)
+                 (user-error "Tree-sitter Nix parser is unavailable"))
+               (when-let*
+                   ((capture
+                     (car (last (treesit-query-capture
+                                 (treesit-buffer-root-node 'nix)
+                                 '((indented_string_expression)
+                                   @string)
+                                 (point)
+                                 (min (1+ (point)) (point-max))))))
+                    (node (cdr capture))
+                    (start (treesit-node-start node))
+                    (end (treesit-node-end node)))
+                 (when (or (< start (point-min))
+                           (> end (point-max)))
+                   (user-error
+                    "Nix literal string extends past narrowing"))
+                 (let ((open (treesit-node-child node 0))
+                       (close (treesit-node-child node -1)))
+                   (unless (and open
+                                close
+                                (not (treesit-node-eq open close))
+                                (string= (treesit-node-type open)
+                                         "''")
+                                (string= (treesit-node-type close)
+                                         "''")
+                                (not (treesit-node-check
+                                      open 'missing))
+                                (not (treesit-node-check
+                                      close 'missing))
+                                (<= (treesit-node-end open)
+                                    (treesit-node-start close)))
+                     (user-error "Nix literal string is not closed"))
+                   (cons (treesit-node-end open)
+                         (treesit-node-start close)))))
+           (bs-edit-indirect--nix-mode-literal-string-bounds))))
     (unless bounds
       (user-error "Point is not in a Nix literal string"))
     (setq bounds
