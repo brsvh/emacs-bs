@@ -36,6 +36,9 @@
 (require 'org-habit)
 (require 'seq)
 (require 'subr-x)
+(require 'url-parse)
+
+(declare-function browse-url "browse-url" (url &rest args))
 
 (defgroup bs-org-agenda nil
   "Personal Org Agenda grid layout and GTD helpers."
@@ -45,6 +48,41 @@
 (defcustom bs-org-agenda-prefix-cols 14
   "Maximum width in character columns for the left prefix column."
   :type 'natnum
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-slot-max-cols 14
+  "Maximum width in columns for the time/status slot column.
+The effective width is never narrower than `01:30-02:15'."
+  :type 'natnum
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-meta-max-cols 24
+  "Maximum width in columns for right-rail delegate/location metadata.
+Set to 0 to omit right-rail metadata."
+  :type 'natnum
+  :group 'bs-org-agenda)
+
+(defcustom bs-org-agenda-location-url-labels
+  '(("\\(?:^\\|[.-]\\)zoom\\(?:[.-]\\|\\'\\)" . "Zoom")
+    ("\\(?:^\\|\\.\\)meet\\.google\\.com\\'" . "Google Meet")
+    ("\\(?:^\\|\\.\\)teams\\.\\(?:microsoft\\.com\\|live\\.com\\)\\'"
+     . "Teams")
+    ("\\(?:^\\|\\.\\)webex\\.com\\'" . "Webex")
+    ("\\(?:^\\|\\.\\)feishu\\.cn\\'" . "Feishu")
+    ("\\(?:^\\|\\.\\)larksuite\\.com\\'" . "Lark")
+    ("\\(?:^\\|\\.\\)meeting\\.tencent\\.com\\'" . "Tencent Meeting")
+    ("\\(?:^\\|\\.\\)voovmeeting\\.com\\'" . "VooV")
+    ("\\(?:^\\|\\.\\)dingtalk\\.com\\'" . "DingTalk")
+    ("\\(?:^\\|\\.\\)jit\\.si\\'" . "Jitsi")
+    ("\\(?:^\\|\\.\\)whereby\\.com\\'" . "Whereby")
+    ("\\(?:^\\|\\.\\)discord\\.\\(?:gg\\|com\\)\\'" . "Discord")
+    ("\\(?:^\\|\\.\\)slack\\.com\\'" . "Slack")
+    ("\\(?:^\\|\\.\\)gather\\.town\\'" . "Gather"))
+  "Alist mapping URL hostname regexps to short location labels.
+Matching is case-insensitive against the hostname of URLs found in
+an entry's `LOCATION' property.  Unmatched URLs fall back to their
+hostname with any leading `www.' stripped."
+  :type '(alist :key-type regexp :value-type string)
   :group 'bs-org-agenda)
 
 (defcustom bs-org-agenda-column-gap 1.5
@@ -74,17 +112,19 @@
   :group 'bs-org-agenda)
 
 (defconst bs-org-agenda-day-prefix
-  "  %(bs-org-agenda-prefix-context)\u200b%?-12t% s\u200c "
+  "  %(bs-org-agenda-prefix-context)\u200b %?-12t% s\u200c "
   "Prefix format for agenda timeline rows.
-The trailing ASCII space after U+200C lets `org-modern-agenda'
-recognize TODO keywords before the alignment pass folds it.")
+The ASCII spaces after U+200B and U+200C preserve plain-text word
+boundaries and let `org-modern-agenda' recognize TODO keywords before
+the alignment pass folds them.")
 
 (defconst bs-org-agenda-gtd-prefix
-  (concat "  %(bs-org-agenda-prefix-context)\u200b"
+  (concat "  %(bs-org-agenda-prefix-context)\u200b "
           "%(bs-org-agenda-gtd-slot)\u200c ")
   "Prefix format for GTD list rows.
-The trailing ASCII space after U+200C lets `org-modern-agenda'
-recognize TODO keywords before the alignment pass folds it.")
+The ASCII spaces after U+200B and U+200C preserve plain-text word
+boundaries and let `org-modern-agenda' recognize TODO keywords before
+the alignment pass folds them.")
 
 (defface bs-org-agenda-habit-done
   '((((background dark))
@@ -350,29 +390,616 @@ Return nil if LO does not split an active descriptive Org link."
                     'bs-org-agenda-face 'shadow))
        (t "")))))
 
+(defun bs-org-agenda--open-aux-url (&optional event)
+  "Open the URL attached to right-rail metadata at point or EVENT."
+  (interactive (list last-input-event))
+  (let* ((url
+          (if (mouse-event-p event)
+              (let* ((posn (event-start event))
+                     (win (posn-window posn))
+                     (pos (posn-point posn)))
+                (when (and (window-live-p win) (integerp pos))
+                  (with-current-buffer (window-buffer win)
+                    (when (and (>= pos (point-min))
+                               (< pos (point-max)))
+                      (get-text-property
+                       pos 'bs-org-agenda-aux-url)))))
+            (get-text-property (point) 'bs-org-agenda-aux-url))))
+    (if (and (stringp url) (not (string-empty-p url)))
+        (browse-url url)
+      (user-error "No location URL at point"))))
+
+(defvar bs-org-agenda--aux-link-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map [mouse-2] #'bs-org-agenda--open-aux-url)
+    (define-key map [return] #'bs-org-agenda--open-aux-url)
+    (define-key map (kbd "RET") #'bs-org-agenda--open-aux-url)
+    map)
+  "Keymap active on clickable URL metadata in agenda rows.")
+
+(defconst bs-org-agenda--bare-url-re
+  (concat "https?://[^ \t\n\r<>\"'—–·"
+          "，。；：！？、（）【】《》「」『』“”‘’]+")
+  "Regexp matching a candidate bare HTTP(S) URL in location text.")
+
+(defconst bs-org-agenda--url-delims
+  (append (concat " \t\n\r([{<)]}>\"',;—–·"
+                  "：！？）】》」』”’"
+                  "（【《「『“‘，。；、")
+          nil)
+  "Characters that delimit the start of a token before a bare URL.")
+
+(defun bs-org-agenda--url-boundary-p (text pos)
+  "Return non-nil if POS in TEXT is a valid start for a bare URL."
+  (or (= pos 0)
+      (let ((ch (aref text (1- pos))))
+        (and (not (or (and (>= ch ?a) (<= ch ?z))
+                      (and (>= ch ?A) (<= ch ?Z))
+                      (and (>= ch ?0) (<= ch ?9))
+                      (memq ch '(?+ ?_))))
+             (let ((start pos))
+               (while (and (> start 0)
+                           (not (memq (aref text (1- start))
+                                      bs-org-agenda--url-delims)))
+                 (setq start (1- start)))
+               (let ((tok (substring text start pos))
+                     (case-fold-search t))
+                 (not
+                  (or (string-match-p
+                       "\\(?:\\`\\|:\\)[a-z][a-z0-9+.-]*\\'" tok)
+                      (string-match-p
+                       (concat "\\(?:\\`\\|:\\)[a-z][a-z0-9+.-]*:"
+                               "\\(?://\\|[^ \t\n\r]*[?/]\\)")
+                       tok)
+                      (string-match-p
+                       "\\(?:\\`\\|:\\)mailto:" tok)))))))))
+
+(defun bs-org-agenda--valid-ipv4-p (str)
+  "Return non-nil if STR is a valid dotted-quad IPv4 literal."
+  (let ((parts (split-string str "\\." nil)))
+    (and (= (length parts) 4)
+         (seq-every-p
+          (lambda (oct)
+            (and (string-match-p "\\`[0-9]\\{1,3\\}\\'" oct)
+                 (or (= (length oct) 1)
+                     (not (eq (aref oct 0) ?0)))
+                 (<= (string-to-number oct) 255)))
+          parts))))
+
+(defun bs-org-agenda--valid-ipv6-p (inner)
+  "Return non-nil if INNER is a valid IPv6 literal without brackets."
+  (when (and (not (string-empty-p inner))
+             (string-match-p "\\`[0-9a-f:.]+\\'" inner)
+             (not (string-search ":::" inner))
+             (not (and (string-prefix-p ":" inner)
+                       (not (string-prefix-p "::" inner))))
+             (not (and (string-suffix-p ":" inner)
+                       (not (string-suffix-p "::" inner)))))
+    (let* ((halves (split-string inner "::" nil))
+           (has-elide (= (length halves) 2)))
+      (when (<= (length halves) 2)
+        (let ((total 0)
+              (ok t)
+              (idx 0))
+          (dolist (half halves)
+            (let ((is-last (= idx (1- (length halves)))))
+              (unless (string-empty-p half)
+                (let* ((groups (split-string half ":" nil))
+                       (gcount (length groups))
+                       (gidx 0))
+                  (dolist (grp groups)
+                    (cond
+                     ((and is-last
+                           (= gidx (1- gcount))
+                           (string-search "." grp))
+                      (if (bs-org-agenda--valid-ipv4-p grp)
+                          (setq total (+ total 2))
+                        (setq ok nil)))
+                     ((string-match-p "\\`[0-9a-f]\\{1,4\\}\\'" grp)
+                      (setq total (1+ total)))
+                     (t
+                      (setq ok nil)))
+                    (setq gidx (1+ gidx))))))
+            (setq idx (1+ idx)))
+          (and ok (if has-elide (<= total 7) (= total 8))))))))
+
+(defun bs-org-agenda--valid-url-host (url)
+  "Return normalized lowercase hostname of HTTP(S) URL, or nil."
+  (when (and (stringp url)
+             (not (string-match-p "[\n\r]" url))
+             (let ((case-fold-search t))
+               (and (string-match
+                     "\\`https?://\\(?:[^/?#@]+@\\)?\\([^/?#]+\\)"
+                     url)
+                    (not (string-search "%" (match-string 1 url))))))
+    (let* ((parsed (url-generic-parse-url url))
+           (type (url-type parsed))
+           (user (url-user parsed))
+           (pass (url-password parsed))
+           (port (url-portspec parsed))
+           (host (url-host parsed)))
+      (when (and (stringp type)
+                 (member (downcase type) '("http" "https"))
+                 (not (and (stringp user)
+                           (string-match-p "[ \t[:cntrl:]]" user)))
+                 (not (and (stringp pass)
+                           (string-match-p "[ \t[:cntrl:]]" pass)))
+                 (or (null port)
+                     (and (integerp port)
+                          (<= 1 port)
+                          (<= port 65535)))
+                 (stringp host))
+        (let ((down (downcase host)))
+          (cond
+           ;; Bracketed IPv6 literal, e.g. [::1] or [2001:db8::1].
+           ((and (string-prefix-p "[" down)
+                 (string-suffix-p "]" down))
+            (when (bs-org-agenda--valid-ipv6-p
+                   (substring down 1 (1- (length down))))
+              down))
+           (t
+            ;; Strip at most one trailing FQDN dot.
+            (let* ((trailing-dot (string-suffix-p "." down))
+                   (clean (if trailing-dot
+                              (substring down 0 (1- (length down)))
+                            down))
+                   (labels (split-string clean "\\." nil)))
+              (when (and (not (string-empty-p clean))
+                         (not (string-prefix-p "." clean))
+                         (not (string-suffix-p "." clean))
+                         (seq-every-p
+                          (lambda (lbl)
+                            (and (not (string-empty-p lbl))
+                                 (not (string-prefix-p "-" lbl))
+                                 (not (string-suffix-p "-" lbl))
+                                 (string-match-p
+                                  "\\`[[:alnum:]-]+\\'" lbl)))
+                          labels)
+                         (or (not (seq-every-p
+                                   (lambda (c)
+                                     (eq (get-char-code-property
+                                          c 'general-category)
+                                         'Nd))
+                                   (car (last labels))))
+                             (and (not trailing-dot)
+                                  (bs-org-agenda--valid-ipv4-p
+                                   clean))))
+                clean)))))))))
+
+(defun bs-org-agenda--url-label (url)
+  "Return a compact platform or hostname label for URL."
+  (let ((host (bs-org-agenda--valid-url-host url)))
+    (if host
+        (let* ((case-fold-search t)
+               (match
+                (seq-some
+                 (lambda (entry)
+                   (when (string-match-p (car entry) host)
+                     (cdr entry)))
+                 bs-org-agenda-location-url-labels)))
+          (or match
+              (let ((short (string-remove-prefix "www." host)))
+                (if (string-search "." short) short host))))
+      url)))
+
+(defun bs-org-agenda--trim-url-tail (url)
+  "Strip unbalanced closers and trailing punctuation from URL."
+  (let ((len (length url))
+        (i 0)
+        (parens 0)
+        (brackets 0)
+        (braces 0)
+        (end nil))
+    (while (and (< i len) (not end))
+      (pcase (aref url i)
+        (?\( (setq parens (1+ parens)))
+        (?\) (if (> parens 0)
+                 (setq parens (1- parens))
+               (setq end i)))
+        (?\[ (setq brackets (1+ brackets)))
+        (?\] (if (> brackets 0)
+                 (setq brackets (1- brackets))
+               (setq end i)))
+        (?\{ (setq braces (1+ braces)))
+        (?\} (if (> braces 0)
+                 (setq braces (1- braces))
+               (setq end i))))
+      (setq i (1+ i)))
+    (setq end (or end len))
+    (while (and (> end 0)
+                (memq (aref url (1- end))
+                      '(?. ?, ?\; ?: ?! ??)))
+      (setq end (1- end)))
+    (substring url 0 end)))
+
+(defun bs-org-agenda--shorten-bare-urls (text)
+  "Replace valid bare HTTP(S) URLs in TEXT with compact labels."
+  (let ((case-fold-search t)
+        (pos 0)
+        (len (length text))
+        (parts nil))
+    (while (< pos len)
+      (if (string-match bs-org-agenda--bare-url-re text pos)
+          (let* ((mb (match-beginning 0))
+                 (raw-url (match-string 0 text))
+                 (clean-url (bs-org-agenda--trim-url-tail raw-url))
+                 (next-pos (+ mb (length clean-url))))
+            (when (> mb pos)
+              (push (substring text pos mb) parts))
+            (if (and (bs-org-agenda--url-boundary-p text mb)
+                     (bs-org-agenda--valid-url-host clean-url))
+                (push (bs-org-agenda--url-label clean-url) parts)
+              (push clean-url parts))
+            (setq pos next-pos))
+        (push (substring text pos) parts)
+        (setq pos len)))
+    (apply #'concat (nreverse parts))))
+
+(defun bs-org-agenda--after-alnum-p (text idx)
+  "Return non-nil if IDX in TEXT is immediately preceded by alnum."
+  (and (> idx 0)
+       (string-match-p "\\`[[:alnum:]]\\'"
+                       (substring text (1- idx) idx))))
+
+(defun bs-org-agenda--apostrophe-p (text idx)
+  "Return non-nil if IDX in TEXT is a word-internal apostrophe."
+  (and (eq (aref text idx) ?')
+       (bs-org-agenda--after-alnum-p text idx)
+       (< (1+ idx) (length text))
+       (string-match-p "\\`[[:alnum:]]\\'"
+                       (substring text (1+ idx) (+ idx 2)))))
+
+(defun bs-org-agenda--strip-empty-quotes (text quote-re)
+  "Strip symmetric quote wrappers matching QUOTE-RE from TEXT.
+Track open-quote state while ignoring apostrophes so closing quotes
+or possessives never merge separate phrases."
+  (let ((pos 0)
+        (len (length text))
+        (parts nil))
+    (while (< pos len)
+      (if (string-match quote-re text pos)
+          (let* ((mb (match-beginning 0))
+                 (me (match-end 0))
+                 (qch (aref text mb))
+                 (in-quote nil)
+                 (i 0))
+            (while (< i mb)
+              (when (eq (aref text i) qch)
+                (unless (and (eq qch ?')
+                             (or (bs-org-agenda--apostrophe-p text i)
+                                 (and (not in-quote)
+                                      (bs-org-agenda--after-alnum-p
+                                       text i))))
+                  (setq in-quote (not in-quote))))
+              (setq i (1+ i)))
+            (when (> mb pos)
+              (push (substring text pos mb) parts))
+            (if (and (not in-quote)
+                     (not (and (eq qch ?')
+                               (bs-org-agenda--after-alnum-p
+                                text mb))))
+                (push "\0" parts)
+              (push (substring text mb (1+ mb)) parts)
+              (setq me (1+ mb)))
+            (setq pos me))
+        (push (substring text pos) parts)
+        (setq pos len)))
+    (apply #'concat (nreverse parts))))
+
+(defun bs-org-agenda--clean-location-rest (text)
+  "Clean non-URL location fragment TEXT after removing a URL.
+Only wrappers enclosing the NUL removal sentinel are stripped so
+ordinary quoted or parenthesized phrases stay intact."
+  (let* ((s text)
+         (sep " \t\n\r.,;:/|·–—，。；：、-")
+         (wrap-sep " \t\n\r.,;:/|·–—，。；：！？、!?-")
+         (pad (concat "[" wrap-sep "]*"))
+         (hole (concat pad "\0" pad))
+         (asym-re
+          (concat "(" hole ")"
+                  "\\|\\[" hole "\\]\\[" pad "\\]"
+                  "\\|\\[" hole "\\]"
+                  "\\|{" hole "}"
+                  "\\|<" hole ">"
+                  "\\|（" hole "）"
+                  "\\|【" hole "】"
+                  "\\|《" hole "》"
+                  "\\|「" hole "」"
+                  "\\|『" hole "』"
+                  "\\|“" hole "”"
+                  "\\|‘" hole "’"))
+         (quote-re (concat "\"" hole "\"\\|'" hole "'"))
+         (open-re
+          (concat "\\([([{<（【《「『“‘]\\)[" wrap-sep "]*"
+                  "\0[" wrap-sep "]*"))
+         (close-re
+          (concat "[" sep "]*\0[" wrap-sep "]*"
+                  "\\([])}>）】》」』”’]\\)"))
+         (sep-ch ",;:/|·–—，；：、-")
+         (term-ch ".!?。！？")
+         (term-sep-re
+          (concat "[ \t\n\r]*[" sep-ch "]+[ \t\n\r]*\0[ \t\n\r]*"
+                  "\\([" term-ch "]\\)"))
+         (dup-sep-re
+          (concat "\\([" term-ch sep-ch "]\\)[ \t\n\r]*\0[ \t\n\r]*"
+                  "[" term-ch sep-ch "]+"))
+         (punct-re
+          (concat "[ \t\n\r]*\0[ \t\n\r]*"
+                  "\\([.,;:!?，。；：！？、]\\)"))
+         (trim-re (concat "\\`[" wrap-sep "]+\\|[" sep "]+\\'"))
+         (prev nil))
+    (while (not (equal s prev))
+      (setq prev s
+            s (replace-regexp-in-string asym-re "\0" s)
+            s (bs-org-agenda--strip-empty-quotes s quote-re)))
+    (setq s (replace-regexp-in-string open-re "\\1" s))
+    (setq s (replace-regexp-in-string close-re "\\1" s))
+    (setq s (replace-regexp-in-string term-sep-re "\\1" s))
+    (setq s (replace-regexp-in-string dup-sep-re "\\1" s))
+    (setq s (replace-regexp-in-string punct-re "\\1" s))
+    (setq s (replace-regexp-in-string "[ \t\n\r\0]+" " " s))
+    (replace-regexp-in-string trim-re "" s)))
+
+(defun bs-org-agenda--parse-location (loc)
+  "Parse raw `LOCATION' string LOC into display text and optional URL.
+Return a plist with `:display', `:url', and `:raw'."
+  (let* ((case-fold-search t)
+         (raw (replace-regexp-in-string
+               "[ \t\n\r\0]+" " " (string-trim loc)))
+         (chunks nil)
+         (pos 0)
+         (len (length raw))
+         (primary-url nil)
+         (primary-label nil)
+         (has-other-link nil)
+         (rest-parts nil))
+    ;; Pass 1: split Org bracket links using `org-link-bracket-re'.
+    (while (< pos len)
+      (if (string-match org-link-bracket-re raw pos)
+          (let* ((mb (match-beginning 0))
+                 (me (match-end 0))
+                 (g1 (match-string 1 raw))
+                 (g2 (match-string 2 raw))
+                 (target (string-trim (org-link-unescape g1)))
+                 (clean-desc (and g2 (string-trim g2))))
+            (when (> mb pos)
+              (push (cons 'text (substring raw pos mb)) chunks))
+            (if (bs-org-agenda--valid-url-host target)
+                (push (list 'http-link target clean-desc) chunks)
+              (setq has-other-link t)
+              (push (list 'other-link
+                          (if (and clean-desc
+                                   (not (string-empty-p clean-desc)))
+                              clean-desc
+                            target))
+                    chunks))
+            (setq pos me))
+        (push (cons 'text (substring raw pos)) chunks)
+        (setq pos len)))
+    ;; Pass 2: extract primary HTTP(S) URL and shorten any extras.
+    (dolist (chunk (nreverse chunks))
+      (pcase (car chunk)
+        ('http-link
+         (let* ((target (nth 1 chunk))
+                (desc (nth 2 chunk))
+                (short-desc
+                 (when (and desc (not (string-empty-p desc)))
+                   (bs-org-agenda--shorten-bare-urls desc)))
+                (lbl (if (and short-desc
+                              (not (string-empty-p short-desc)))
+                         short-desc
+                       (bs-org-agenda--url-label target))))
+           (if (null primary-url)
+               (progn
+                 (setq primary-url target
+                       primary-label lbl)
+                 (push "\0" rest-parts))
+             (push lbl rest-parts))))
+        ('other-link
+         (push (cons 'other-link (nth 1 chunk)) rest-parts))
+        ('text
+         (let* ((txt (cdr chunk))
+                (tpos 0)
+                (tlen (length txt)))
+           (while (< tpos tlen)
+             (if (string-match bs-org-agenda--bare-url-re txt tpos)
+                 (let* ((mb (match-beginning 0))
+                        (raw-url (match-string 0 txt))
+                        (clean-url
+                         (bs-org-agenda--trim-url-tail raw-url))
+                        (next-pos (+ mb (length clean-url))))
+                   (when (> mb tpos)
+                     (push (substring txt tpos mb) rest-parts))
+                   (if (and (bs-org-agenda--url-boundary-p txt mb)
+                            (bs-org-agenda--valid-url-host clean-url))
+                       (let ((lbl (bs-org-agenda--url-label
+                                   clean-url)))
+                         (if (null primary-url)
+                             (progn
+                               (setq primary-url clean-url
+                                     primary-label lbl)
+                               (push "\0" rest-parts))
+                           (push lbl rest-parts)))
+                     (push clean-url rest-parts))
+                   (setq tpos next-pos))
+               (push (substring txt tpos) rest-parts)
+               (setq tpos tlen)))))))
+    (cond
+     (primary-url
+      (let* ((rest-raw
+              (mapconcat
+               (lambda (part)
+                 (if (consp part)
+                     (bs-org-agenda--shorten-bare-urls (cdr part))
+                   part))
+               (nreverse rest-parts)
+               ""))
+             (rest (bs-org-agenda--clean-location-rest rest-raw))
+             (label-in-rest
+              (with-syntax-table (standard-syntax-table)
+                (let ((label-re
+                       (concat
+                        (when (string-match-p "\\`\\w" primary-label)
+                          "\\<")
+                        (regexp-quote primary-label)
+                        (when (string-match-p "\\w\\'" primary-label)
+                          "\\>"))))
+                  (string-match-p label-re rest))))
+             (display
+              (cond
+               ((string-empty-p rest) primary-label)
+               (label-in-rest rest)
+               (t (format "%s (%s)" rest primary-label)))))
+        (list :display display :url primary-url :raw raw)))
+     (has-other-link
+      (let* ((joined
+              (mapconcat
+               (lambda (part)
+                 (if (consp part)
+                     (bs-org-agenda--shorten-bare-urls (cdr part))
+                   part))
+               (nreverse rest-parts)
+               ""))
+             (clean (string-trim
+                     (replace-regexp-in-string
+                      "[ \t\n\r\0]+" " " joined))))
+        (list :display (if (string-empty-p clean) raw clean)
+              :url nil
+              :raw raw)))
+     (t
+      (list :display raw :url nil :raw raw)))))
+
+(defconst bs-org-agenda--aux-link-mouse-face
+  '(highlight (:underline t))
+  "Mouse hover face for clickable URL metadata in agenda rows.")
+
+(defun bs-org-agenda--guard-aux-colon (str)
+  "Append an invisible word joiner if STR ends with a colon.
+This prevents `org-agenda-align-tags' and `org-modern-agenda' from
+matching trailing `:token:' inside right-rail metadata."
+  (if (and str
+           (> (length str) 0)
+           (string-suffix-p ":" (substring-no-properties str)))
+      (let* ((last (1- (length str)))
+             (url (get-text-property last 'bs-org-agenda-aux-url str))
+             (kmap (get-text-property last 'keymap str))
+             (follow (get-text-property last 'follow-link str))
+             (mface (get-text-property last 'mouse-face str))
+             (tip (get-text-property last 'help-echo str))
+             (saved-tip
+              (get-text-property last 'bs-org-agenda-help-echo str)))
+        (concat str
+                (apply
+                 #'propertize
+                 "\u2060"
+                 'display ""
+                 'face 'shadow
+                 'bs-org-agenda-face 'shadow
+                 'bs-org-agenda-aux t
+                 (append
+                  (when url (list 'bs-org-agenda-aux-url url))
+                  (when kmap (list 'keymap kmap))
+                  (when follow (list 'follow-link follow))
+                  (when mface (list 'mouse-face mface))
+                  (when tip (list 'help-echo tip))
+                  (when saved-tip
+                    (list 'bs-org-agenda-help-echo saved-tip))))))
+    str))
+
+(defun bs-org-agenda--fit-aux-meta (aux-str max-px)
+  "Fit propertized metadata AUX-STR within MAX-PX pixels.
+Preserve metadata, link, and `help-echo' text properties across
+truncation and keep the trailing-colon guard intact."
+  (let* ((len (length aux-str))
+         (core (if (and (> len 0)
+                        (eq (aref aux-str (1- len)) ?\u2060)
+                        (equal (get-text-property
+                                (1- len) 'display aux-str)
+                               ""))
+                   (substring aux-str 0 (1- len))
+                 aux-str))
+         (has-core (> (length core) 0))
+         (url (and has-core
+                   (get-text-property 0 'bs-org-agenda-aux-url core)))
+         (tip (and has-core
+                   (or (get-text-property
+                        0 'bs-org-agenda-help-echo core)
+                       (get-text-property 0 'help-echo core))))
+         (fitted
+          (if (or (not has-core)
+                  (<= (bs-org-agenda--string-pixel-width core)
+                      max-px))
+              core
+            (let* ((trunc (bs-org-agenda--truncate-to-px core max-px))
+                   (full-tip (or tip (substring-no-properties core))))
+              (add-text-properties
+               0 (length trunc)
+               (append
+                (list 'face 'shadow
+                      'bs-org-agenda-face 'shadow
+                      'bs-org-agenda-aux t
+                      'help-echo full-tip
+                      'bs-org-agenda-help-echo full-tip)
+                (when url
+                  (list 'bs-org-agenda-aux-url url
+                        'keymap bs-org-agenda--aux-link-map
+                        'follow-link t
+                        'mouse-face
+                        bs-org-agenda--aux-link-mouse-face)))
+               trunc)
+              trunc))))
+    (bs-org-agenda--guard-aux-colon fitted)))
+
 (defun bs-org-agenda--inline-meta ()
   "Return right-rail delegate or location metadata for current entry."
   (when (derived-mode-p 'org-mode)
-    (let* ((who (org-entry-get (point) "DELEGATED_TO"))
-           (loc (org-entry-get (point) "LOCATION"))
-           (raw (cond
-                 ((and who (not (string-empty-p who)))
-                  (format "→ %s" (string-trim who)))
-                 ((and loc (not (string-empty-p loc)))
-                  (format "@ %s" (string-trim loc)))))
-           (str (when raw
-                  (propertize raw
-                              'face 'shadow
-                              'bs-org-agenda-aux t))))
-      (if (and str (string-suffix-p ":" raw))
-          ;; Prevent `org-agenda-align-tags' and `org-modern-agenda'
-          ;; from matching trailing `:token:' inside metadata.
-          (concat str
-                  (propertize "\u2060"
-                              'display ""
-                              'face 'shadow
-                              'bs-org-agenda-aux t))
-        str))))
+    (let* ((raw-who (org-entry-get (point) "DELEGATED_TO"))
+           (raw-loc (org-entry-get (point) "LOCATION"))
+           (who (and (stringp raw-who) (string-trim raw-who)))
+           (loc (and (stringp raw-loc) (string-trim raw-loc)))
+           (str
+            (cond
+             ((and who (not (string-empty-p who)))
+              (let ((norm (replace-regexp-in-string
+                           "[ \t\n\r]+" " " who)))
+                (propertize (format "→ %s" norm)
+                            'face 'shadow
+                            'bs-org-agenda-face 'shadow
+                            'bs-org-agenda-aux t)))
+             ((and loc (not (string-empty-p loc)))
+              (let* ((parsed (bs-org-agenda--parse-location loc))
+                     (disp
+                      (format "@ %s" (plist-get parsed :display)))
+                     (url (plist-get parsed :url))
+                     (raw (plist-get parsed :raw)))
+                (if url
+                    (let ((tip (if (equal raw url)
+                                   (format "Click or RET: %s" url)
+                                 (format "%s\nClick or RET: %s"
+                                         raw url))))
+                      (propertize
+                       disp
+                       'face 'shadow
+                       'bs-org-agenda-face 'shadow
+                       'bs-org-agenda-aux t
+                       'bs-org-agenda-aux-url url
+                       'keymap bs-org-agenda--aux-link-map
+                       'follow-link t
+                       'mouse-face bs-org-agenda--aux-link-mouse-face
+                       'help-echo tip
+                       'bs-org-agenda-help-echo tip))
+                  (let ((tip (unless (equal disp (format "@ %s" raw))
+                               (format "@ %s" raw))))
+                    (apply
+                     #'propertize
+                     disp
+                     'face 'shadow
+                     'bs-org-agenda-face 'shadow
+                     'bs-org-agenda-aux t
+                     (when tip
+                       (list 'help-echo tip
+                             'bs-org-agenda-help-echo tip))))))))))
+      (bs-org-agenda--guard-aux-colon str))))
 
 ;;;###autoload
 (defun bs-org-agenda-format-date (date)
@@ -466,9 +1093,14 @@ when `org-agenda-remove-tags' is t."
   "Regexp matching an Org priority cookie at point or end of line.")
 
 (defun bs-org-agenda--normalize-slot (slot-raw)
-  "Trim SLOT-RAW and collapse runs of spaces preserving properties."
-  (replace-regexp-in-string
-   " \\( +\\)" "" (string-trim slot-raw) nil nil 1))
+  "Trim SLOT-RAW, collapse spaces, and drop trailing colons."
+  (let* ((collapsed
+          (replace-regexp-in-string
+           " \\( +\\)" "" (string-trim slot-raw) nil nil 1))
+         (end (length collapsed)))
+    (while (and (> end 0) (eq (aref collapsed (1- end)) ?:))
+      (setq end (1- end)))
+    (string-trim-right (substring collapsed 0 end))))
 
 (defun bs-org-agenda--measure-columns ()
   "Measure widest normalized slot, tag, TODO, and priority widths."
@@ -580,9 +1212,17 @@ when `org-agenda-remove-tags' is t."
               (setq-local bs-org-agenda--last-measured
                           current-measured))
             current-measured))
-         (slot-px
+         (slot-max-px
           (max default-slot-px
-               (or (plist-get measured :max-slot-px) 0)))
+               (* bs-org-agenda-slot-max-cols cw)
+               (if (> bs-org-agenda-slot-max-cols 0)
+                   (string-pixel-width
+                    (make-string bs-org-agenda-slot-max-cols ?0))
+                 0)))
+         (slot-px
+          (min slot-max-px
+               (max default-slot-px
+                    (or (plist-get measured :max-slot-px) 0))))
          (default-todo-px
           (if (and (facep 'org-modern-todo) (facep 'org-modern-label))
               (string-pixel-width
@@ -731,9 +1371,14 @@ when `org-agenda-remove-tags' is t."
     display
     help-echo
     invisible
+    keymap
+    follow-link
     org-habit-p
     bs-org-agenda-aligned
+    bs-org-agenda-aux
+    bs-org-agenda-aux-url
     bs-org-agenda-face
+    bs-org-agenda-help-echo
     bs-org-agenda-habit-p
     bs-org-agenda-habit-ribbon)
   "Visual properties preserved when restoring line metadata.")
@@ -965,11 +1610,11 @@ LAYOUT provides the pixel column offsets."
                    (align-x (max slot-min-px (- slot-right-px t-px))))
               (delete-region b-end c-beg)
               (goto-char b-end)
-              (insert (propertize time-str 'face 'org-time-grid))
+              (insert " " (propertize time-str 'face 'org-time-grid))
               (setq c-beg (point)
                     c-end (1+ c-beg)
                     eol (line-end-position))
-              (put-text-property b-beg b-end 'display
+              (put-text-property b-beg (1+ b-end) 'display
                                  `(space :align-to (,align-x)))
               (put-text-property b-beg b-end 'bs-org-agenda-aligned t)
               (put-text-property c-beg (min (1+ c-end) eol) 'display
@@ -1092,7 +1737,7 @@ LAYOUT supplies pixel column offsets."
                     (setq slot-str trunc))))
               (delete-region b-end c-beg)
               (goto-char b-end)
-              (insert slot-str)
+              (insert " " slot-str)
               (setq c-beg (point)
                     c-end (1+ c-beg)
                     eol (line-end-position))
@@ -1101,7 +1746,7 @@ LAYOUT supplies pixel column offsets."
                      (slot-align-x
                       (max slot-min-px (- slot-right-px s-px))))
                 (put-text-property
-                 b-beg b-end 'display
+                 b-beg (1+ b-end) 'display
                  `(space :align-to (,slot-align-x))))
               (goto-char c-end)
               (let ((case-fold-search nil)
@@ -1193,7 +1838,9 @@ LAYOUT supplies pixel column offsets."
                   (and is-habit
                        (bs-org-agenda--build-habit-graph marker))))
              (aux-str meta-str)
-             (aux-px (if aux-str (string-pixel-width aux-str) 0))
+             (aux-px (if aux-str
+                         (bs-org-agenda--string-pixel-width aux-str)
+                       0))
              (body-end (max title-beg (or habit-beg gap-beg eol))))
         (save-excursion
           (goto-char body-end)
@@ -1205,28 +1852,73 @@ LAYOUT supplies pixel column offsets."
             (goto-char body-end)
             (insert " "))
           (setq eol (line-end-position)))
-        (let* ((aux-start-x (and aux-str (- meta-right-x aux-px)))
-               (tag-start-x (and span (- right-edge-x tag-px)))
-               (content-limit-x
-                (cond
-                 (aux-start-x (- aux-start-x gap-px))
-                 (tag-start-x (- tag-start-x gap-px))
-                 (t right-edge-x)))
-               (max-body-px
-                (max (* 12 cw) (- content-limit-x title-x-px)))
-               (body-str (buffer-substring title-beg body-end)))
-          (when (> (bs-org-agenda--string-pixel-width body-str)
-                   max-body-px)
-            (let ((trunc (bs-org-agenda--truncate-to-px
-                          body-str max-body-px)))
-              (put-text-property 0 (length trunc) 'help-echo
-                                 (substring-no-properties body-str)
-                                 trunc)
-              (delete-region title-beg body-end)
-              (goto-char title-beg)
-              (insert trunc)
-              (setq eol (line-end-position)
-                    body-end (point)))))
+        (let* ((body-str (buffer-substring title-beg body-end))
+               (body-raw-px
+                (bs-org-agenda--string-pixel-width body-str))
+               (total-avail (max 0 (- meta-right-x title-x-px)))
+               (col-px (max cw (string-pixel-width "0")))
+               (meta-max-px
+                (if (> bs-org-agenda-meta-max-cols 0)
+                    (max (* bs-org-agenda-meta-max-cols col-px)
+                         (string-pixel-width
+                          (make-string bs-org-agenda-meta-max-cols
+                                       ?0)))
+                  0)))
+          (when aux-str
+            (if (<= meta-max-px 0)
+                (setq aux-str nil
+                      aux-px 0)
+              (let* ((min-title-px
+                      (min body-raw-px
+                           (max (* 20 col-px)
+                                (floor (* 0.55 total-avail)))))
+                     (reserve-px (max cw (+ min-title-px gap-px)))
+                     (aux-avail (- total-avail reserve-px))
+                     (aux-budget (min meta-max-px aux-avail))
+                     (min-aux-px
+                      (min aux-px meta-max-px (* 6 col-px))))
+                (if (< aux-budget min-aux-px)
+                    (setq aux-str nil
+                          aux-px 0)
+                  (let* ((orig-plain
+                          (substring-no-properties aux-str))
+                         (fitted (bs-org-agenda--fit-aux-meta
+                                  aux-str aux-budget))
+                         (fit-px (bs-org-agenda--string-pixel-width
+                                  fitted))
+                         (fit-plain
+                          (substring-no-properties fitted)))
+                    (if (or (> fit-px aux-budget)
+                            (and (not (string-match-p
+                                       "\\`[@→]?…\u2060?\\'"
+                                       orig-plain))
+                                 (string-match-p
+                                  "\\`[@→]?…\u2060?\\'"
+                                  fit-plain)))
+                        (setq aux-str nil
+                              aux-px 0)
+                      (setq aux-str fitted
+                            aux-px fit-px)))))))
+          (let* ((aux-start-x (and aux-str (- meta-right-x aux-px)))
+                 (tag-start-x (and span (- right-edge-x tag-px)))
+                 (content-limit-x
+                  (cond
+                   (aux-start-x (- aux-start-x gap-px))
+                   (tag-start-x (- tag-start-x gap-px))
+                   (t right-edge-x)))
+                 (max-body-px
+                  (max (* 12 col-px) (- content-limit-x title-x-px))))
+            (when (> body-raw-px max-body-px)
+              (let ((trunc (bs-org-agenda--truncate-to-px
+                            body-str max-body-px)))
+                (put-text-property 0 (length trunc) 'help-echo
+                                   (substring-no-properties body-str)
+                                   trunc)
+                (delete-region title-beg body-end)
+                (goto-char title-beg)
+                (insert trunc)
+                (setq eol (line-end-position)
+                      body-end (point))))))
         (let ((tag-search-start (max bol (1- body-end))))
           (when aux-str
             (let* ((span-a (and span
@@ -1275,6 +1967,7 @@ LAYOUT supplies pixel column offsets."
               (setq eol (line-end-position)))))
         (when line-props
           (add-text-properties bol eol line-props))
+        (bs-org-agenda--restore-aux-properties bol eol)
         (remove-text-properties
          bol eol '(org-habit-p nil bs-org-agenda-habit-p nil))
         (when habit-str
@@ -1489,6 +2182,68 @@ WIN-PX, CW, and MARGIN-PX determine the hairline rule width."
           (put-text-property pos next 'face saved))
         (setq pos next)))))
 
+(defun bs-org-agenda--restore-aux-properties (beg end)
+  "Restore aux link and tooltip properties in [BEG, END).
+Repairs `keymap', `follow-link', `mouse-face', `help-echo', and
+`org-link' invisibility if function `org-activate-links' ran over
+already aligned metadata during re-finalization."
+  (let ((pos beg))
+    (while (< pos end)
+      (let ((next (or (next-single-property-change
+                       pos 'bs-org-agenda-aux nil end)
+                      end)))
+        (when (get-text-property pos 'bs-org-agenda-aux)
+          (remove-text-properties
+           pos next '(htmlize-link nil font-lock-multiline nil))
+          (let ((p pos))
+            (while (< p next)
+              (let ((inext (or (next-single-property-change
+                                p 'invisible nil next)
+                               next)))
+                (when (eq (get-text-property p 'invisible) 'org-link)
+                  (remove-text-properties p inext '(invisible nil)))
+                (setq p inext))))
+          (let ((p pos))
+            (while (< p next)
+              (let* ((u-next (or (next-single-property-change
+                                  p 'bs-org-agenda-aux-url nil next)
+                                 next))
+                     (t-next (or (next-single-property-change
+                                  p 'bs-org-agenda-help-echo nil next)
+                                 next))
+                     (s-next (min u-next t-next))
+                     (url (get-text-property
+                           p 'bs-org-agenda-aux-url))
+                     (tip (get-text-property
+                           p 'bs-org-agenda-help-echo)))
+                (if url
+                    (add-text-properties
+                     p s-next
+                     (append
+                      (list 'keymap bs-org-agenda--aux-link-map
+                            'follow-link t
+                            'mouse-face
+                            bs-org-agenda--aux-link-mouse-face)
+                      (when tip (list 'help-echo tip))))
+                  (let ((row-mface
+                         (save-excursion
+                           (goto-char p)
+                           (get-text-property
+                            (line-beginning-position) 'mouse-face))))
+                    (remove-text-properties
+                     p s-next '(keymap nil follow-link nil))
+                    (if row-mface
+                        (put-text-property
+                         p s-next 'mouse-face row-mface)
+                      (remove-text-properties
+                       p s-next '(mouse-face nil)))
+                    (if tip
+                        (put-text-property p s-next 'help-echo tip)
+                      (remove-text-properties
+                       p s-next '(help-echo nil)))))
+                (setq p s-next)))))
+        (setq pos next)))))
+
 (defun bs-org-agenda--align-hook-active-p ()
   "Return non-nil if `bs-org-agenda-align-columns' is active."
   (let ((val org-agenda-finalize-hook))
@@ -1625,6 +2380,7 @@ without U+200B/U+200C sentinels keep native inline graphs."
          (win (or (get-buffer-window (current-buffer) t)
                   (selected-window))))
     (bs-org-agenda--restore-saved-faces (point-min) (point-max))
+    (bs-org-agenda--restore-aux-properties (point-min) (point-max))
     (let ((layout (bs-org-agenda--compute-layout win)))
       (save-excursion
         (goto-char (point-min))
