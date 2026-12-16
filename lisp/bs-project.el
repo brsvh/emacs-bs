@@ -1,4 +1,4 @@
-;;; bs-project.el --- Project integration  -*- lexical-binding:t -*-
+;;; bs-project.el --- Project integration  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang
 
@@ -30,6 +30,7 @@
 
 (require 'cl-lib)
 (require 'project)
+(require 'tab-bar)
 (require 'tabspaces)
 
 (defun bs-project-directory-normalizer (directory)
@@ -37,9 +38,9 @@
   (file-name-as-directory (expand-file-name directory)))
 
 (defun bs-project-same-project-p (directory another-directory)
-  "Return non-nil when DIRECTORY and ANOTHER-DIRECTORY same name."
-  (and directory
-       another-directory
+  "Return non-nil when DIRECTORY and ANOTHER-DIRECTORY match."
+  (and (stringp directory)
+       (stringp another-directory)
        (string= (bs-project-directory-normalizer directory)
                 (bs-project-directory-normalizer another-directory))))
 
@@ -77,6 +78,18 @@
                   project-directory))
                tabspaces-project-tab-map))))
 
+(defun bs-project--unique-tab-name (base existing-names)
+  "Return BASE if unused in EXISTING-NAMES, or a unique variant."
+  (if (not (member base existing-names))
+      base
+    (let ((index 2)
+          candidate)
+      (while (progn
+               (setq candidate (format "%s<%d>" base index))
+               (member candidate existing-names))
+        (cl-incf index))
+      candidate)))
+
 (defun bs-project-switch-to-project-workspace (project)
   "Switch to or create the tabspaces workspace for PROJECT."
   (let ((project-directory (bs-project-directory project)))
@@ -87,16 +100,34 @@
                  (bs-project-current-buffer-project-directory)
                  project-directory))
       (let* ((existing-tab-names (tabspaces--list-tabspaces))
-             (tab-name (or (bs-project-tab-name
-                            project-directory)
-                           (tabspaces-generate-descriptive-tab-name
-                            project-directory
-                            existing-tab-names))))
-        (if (member tab-name existing-tab-names)
+             (recorded-tab-name
+              (bs-project-tab-name project-directory))
+             (reuse-tab-name
+              (and recorded-tab-name
+                   (member recorded-tab-name existing-tab-names)
+                   (let ((owner (tabspaces--get-project-for-tab
+                                 recorded-tab-name)))
+                     (or (null owner)
+                         (bs-project-same-project-p
+                          owner project-directory)))
+                   recorded-tab-name))
+             (tab-name
+              (or reuse-tab-name
+                  (let* ((generated
+                          (tabspaces-generate-descriptive-tab-name
+                           project-directory
+                           existing-tab-names))
+                         (live-names (tabspaces--list-tabspaces)))
+                    (bs-project--unique-tab-name
+                     generated live-names)))))
+        (if reuse-tab-name
             (tab-bar-switch-to-tab tab-name)
-          (tab-bar-new-tab)
+          (let ((tab-bar-new-tab-choice
+                 (lambda () (get-buffer-create "*scratch*"))))
+            (tab-bar-new-tab))
           (tab-bar-rename-tab tab-name))
-        (bs-project-remember-project-tab project-directory tab-name)))))
+        (bs-project-remember-project-tab
+         project-directory tab-name)))))
 
 ;;;###autoload
 (defun bs-project-find-file (&optional include-all)
@@ -110,8 +141,8 @@ root, except VCS directories listed in `vc-directory-exclusion-list'."
          (suggested-filename
           (delq nil
                 (list (and buffer-file-name
-                           (project--find-default-from buffer-file-name
-                                                       project))
+                           (project--find-default-from
+                            buffer-file-name project))
                       (thing-at-point 'filename)))))
     (bs-project-switch-to-project-workspace project)
     (let ((project-files-relative-names t))
