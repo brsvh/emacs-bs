@@ -1,4 +1,4 @@
-;;; bs-htmlize.el --- PDF printing  -*- lexical-binding:t -*-
+;;; bs-htmlize.el --- PDF printing  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Bingshan Chang
 
@@ -31,6 +31,7 @@
 (require 'cl-lib)
 (require 'htmlize)
 (require 'json)
+(require 'url-util)
 
 (defgroup bs-htmlize nil
   "Print decorated buffer text to PDF."
@@ -124,11 +125,11 @@ Include each string only in the fragment containing its endpoint."
               (and (<= begin start)
                    (or (< start end)
                        (and empty (= start end (point-max)))))))
-        (when (and after
+        (when (and (stringp after)
                    (if empty at-start
                      (and (< begin stop) (<= stop end))))
           (push (cons (- stop begin) after) additions))
-        (when (and before at-start)
+        (when (and (stringp before) at-start)
           (push (cons (- start begin) before) additions))))
     (if (null additions)
         text
@@ -173,7 +174,8 @@ is non-nil.  Display the process log on failure."
       (unwind-protect
           (condition-case err
               (progn
-                (unless (and (zerop (process-exit-status process))
+                (unless (and (eq (process-status process) 'exit)
+                             (zerop (process-exit-status process))
                              (file-exists-p pdf))
                   (error "Renderer exited without producing a PDF"))
                 (copy-file pdf file overwrite)
@@ -187,6 +189,14 @@ is non-nil.  Display the process log on failure."
              (message "PDF printing failed: %s"
                       (error-message-string err))))
         (delete-directory directory t)))))
+
+(defun bs-htmlize--file-url (file)
+  "Return a percent-encoded `file://' URL for local FILE."
+  (let ((allowed (copy-sequence url-path-allowed-chars)))
+    (aset allowed ?% nil)
+    (concat "file://"
+            (url-hexify-string (encode-coding-string file 'utf-8)
+                               allowed))))
 
 ;;;###autoload
 (defun bs-htmlize-print-pdf (begin end file &optional overwrite)
@@ -204,13 +214,20 @@ permits replacement.  Render asynchronously in a temporary profile."
           (file (read-file-name
                  "Print to PDF: " nil nil nil
                  (concat (if (equal name "") "buffer" name) ".pdf")))
-          (overwrite (and (file-exists-p file)
-                          (yes-or-no-p "Replace existing PDF? "))))
+          (overwrite
+           (and (not (file-remote-p file))
+                (file-exists-p file)
+                (not (file-directory-p file))
+                (string-equal
+                 (downcase (or (file-name-extension file) "")) "pdf")
+                (yes-or-no-p "Replace existing PDF? "))))
      (list (if region (region-beginning) (point-min))
            (if region (region-end) (point-max)) file overwrite)))
   (setq file (expand-file-name file))
   (when (file-remote-p file)
     (user-error "Choose a local PDF destination"))
+  (when (file-directory-p file)
+    (user-error "Destination is a directory: %s" file))
   (unless (string-equal
            (downcase (or (file-name-extension file) "")) "pdf")
     (user-error "The destination must end in .pdf"))
@@ -232,9 +249,10 @@ permits replacement.  Render asynchronously in a temporary profile."
            (list bs-htmlize-browser "--headless"
                  "--disable-background-networking" "--no-first-run"
                  "--no-pdf-header-footer"
-                 (concat "--user-data-dir=" directory "/profile")
+                 (concat "--user-data-dir="
+                         (expand-file-name "profile" directory))
                  (concat "--print-to-pdf=" pdf)
-                 (concat "file://" html))
+                 (bs-htmlize--file-url html))
            :sentinel (apply-partially #'bs-htmlize--finish-print
                                       directory file overwrite)))
       ((error quit)
