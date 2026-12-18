@@ -25,8 +25,8 @@
 
 ;; Pixel-aligned five-column grid layout, dual right rails, bold NOW
 ;; time marker, second-line borderless habit ribbons, vertical
-;; breathing room, bottom side-window sizing, and span-aware GTD skip
-;; predicates for `org-agenda'.
+;; breathing room, configurable window display, and span-aware GTD
+;; skip predicates for `org-agenda'.
 
 ;;; Code:
 
@@ -101,14 +101,124 @@ hostname with any leading `www.' stripped."
                  number)
   :group 'bs-org-agenda)
 
-(defcustom bs-org-agenda-max-window-height-ratio 0.6
-  "Maximum fraction of frame pixel height for the agenda side window."
-  :type 'number
-  :group 'bs-org-agenda)
+(defconst bs-org-agenda--buffer-name-re
+  "\\`\\*Org Agenda\\(?:([^z-a]*)\\)?\\*\\'"
+  "Regexp matching standard and sticky `org-agenda' buffer names.")
 
-(defcustom bs-org-agenda-min-window-lines 10
-  "Minimum height in lines for the agenda bottom side window."
-  :type 'natnum
+(defvar bs-org-agenda--setup-done nil
+  "Non-nil once `bs-org-agenda-setup' has been called.")
+
+(defvar bs-org-agenda--display-buffer-entry nil
+  "Rule currently installed in `display-buffer-alist'.")
+
+(defvar bs-org-agenda-display-buffer-action)
+
+(defun bs-org-agenda--buffer-match-p (buffer _action)
+  "Return non-nil if BUFFER is an `org-agenda' buffer."
+  (let ((name (if (bufferp buffer) (buffer-name buffer) buffer))
+        (buf (get-buffer buffer))
+        (case-fold-search nil))
+    (or (and (stringp name)
+             (or (and (boundp 'org-agenda-buffer-name)
+                      (stringp org-agenda-buffer-name)
+                      (string= name org-agenda-buffer-name))
+                 (and (boundp 'org-agenda-buffer-tmp-name)
+                      (stringp org-agenda-buffer-tmp-name)
+                      (string= name org-agenda-buffer-tmp-name))
+                 (string-match-p bs-org-agenda--buffer-name-re name)))
+        (and (buffer-live-p buf)
+             (with-current-buffer buf
+               (derived-mode-p 'org-agenda-mode))))))
+
+(defun bs-org-agenda--window-owned-p (win buf)
+  "Return non-nil if WIN was created for BUF, not reused over one."
+  (and (eq (nth 3 (window-parameter win 'quit-restore)) buf)
+       (not (eq (nth 3 (window-parameter win 'quit-restore-prev))
+                buf))))
+
+(defun bs-org-agenda--window-height-wrapper (win)
+  "Mark WIN as managed and invoke the configured height function."
+  (let* ((action (default-value
+                  'bs-org-agenda-display-buffer-action))
+         (alist (and (consp action)
+                     (listp (cdr action))
+                     (cdr action)))
+         (height-fn (cdr-safe (assq 'window-height alist))))
+    (when (and (functionp height-fn)
+               (not (eq height-fn
+                        #'bs-org-agenda--window-height-wrapper))
+               (bs-org-agenda--window-owned-p
+                win (window-buffer win)))
+      (set-window-parameter win 'bs-org-agenda--managed t)
+      (funcall height-fn win))))
+
+(defun bs-org-agenda--managed-display-entry-p (entry)
+  "Return non-nil if `display-buffer-alist' ENTRY is managed here."
+  (or (and bs-org-agenda--display-buffer-entry
+           (equal entry bs-org-agenda--display-buffer-entry))
+      (and (consp entry)
+           (eq (car entry) #'bs-org-agenda--buffer-match-p))))
+
+(defun bs-org-agenda--sync-display-buffer-alist (action)
+  "Install, update, or remove the managed display rule for ACTION."
+  (setq display-buffer-alist
+        (seq-remove #'bs-org-agenda--managed-display-entry-p
+                    display-buffer-alist)
+        bs-org-agenda--display-buffer-entry nil)
+  (when (consp action)
+    (let* ((fns (car action))
+           (alist (and (listp (cdr action)) (cdr action)))
+           (height-fn (cdr-safe (assq 'window-height alist)))
+           (wrapper #'bs-org-agenda--window-height-wrapper)
+           (final-alist
+            (if (and (functionp height-fn)
+                     (not (eq height-fn wrapper)))
+                (cons (cons 'window-height wrapper)
+                      (assq-delete-all 'window-height
+                                       (copy-alist alist)))
+              (copy-alist alist)))
+           (entry (cons #'bs-org-agenda--buffer-match-p
+                        (cons fns final-alist))))
+      (setq bs-org-agenda--display-buffer-entry entry)
+      (push entry display-buffer-alist))))
+
+(defun bs-org-agenda--set-display-buffer-action (sym val)
+  "Set SYM to VAL and refresh the managed display rule if active."
+  ;; Match `default-value' readers and active `display-buffer-alist'.
+  (set-default sym val)
+  (when bs-org-agenda--setup-done
+    (bs-org-agenda--sync-display-buffer-alist val)))
+
+(defcustom bs-org-agenda-display-buffer-action
+  '((display-buffer-reuse-window display-buffer-at-bottom))
+  "Action used to display `org-agenda' buffers when setup is active.
+Installed into `display-buffer-alist' by `bs-org-agenda-setup' to
+match `org-agenda' buffers (including sticky and custom-named ones).
+Set to nil to leave `display-buffer-alist' untouched.  When changing
+this option after `bs-org-agenda-setup', use `setopt', Customize, or
+call `bs-org-agenda-setup' again so the rule stays synchronized.
+
+By default, agenda buffers reuse an existing window or open at the
+bottom of the frame using Emacs's default height, avoiding bottom
+side-window slot 0 used by `transient' popups.  If the action alist
+sets `window-height' to a function (such as `fit-window-to-buffer'),
+`bs-org-agenda-align-columns' invokes it again after finalization on
+windows created for the agenda buffer so sizing reflects the
+populated content.
+
+Note that `org-agenda-window-setup' defaults to `reorganize-frame',
+under which `org-agenda-fit-window-to-buffer' overrides non-function
+heights (as well as sticky-reopen, interactive limit, and append
+resizes).  Set `org-agenda-window-setup' to `other-window' for pure
+`display-buffer' height behavior; when `display-buffer' is invoked,
+this rule takes precedence over `org-agenda-window-setup' placement."
+  :type '(choice (const :tag "Do not configure" nil)
+                 (cons (choice function
+                               (repeat :tag "Functions" function))
+                       alist))
+  :risky t
+  :initialize #'custom-initialize-default
+  :set #'bs-org-agenda--set-display-buffer-action
   :group 'bs-org-agenda)
 
 (defconst bs-org-agenda-day-prefix
@@ -169,24 +279,71 @@ the alignment pass folds them.")
 (defvar-local bs-org-agenda--last-measured nil
   "Cached column pixel metrics from the last full agenda finalize.")
 
-;;;###autoload
-(defun bs-org-agenda-fit-bottom-window (window)
-  "Fit agenda side WINDOW to buffer height within the ratio cap."
-  (let* ((frame (window-frame window))
-         (max-px
-          (floor (* bs-org-agenda-max-window-height-ratio
-                    (frame-pixel-height frame))))
-         (lh (max 1
-                  (if window-resize-pixelwise
-                      (window-default-line-height window)
-                    (frame-char-height frame))))
-         (max-lines
-          (max bs-org-agenda-min-window-lines (/ max-px lh))))
-    (with-current-buffer (window-buffer window)
+(defun bs-org-agenda--apply-window-height (win)
+  "Re-apply a function-valued `window-height' on managed WIN."
+  (when-let* ((bs-org-agenda--setup-done)
+              ((window-live-p win))
+              ((eq (window-buffer win) (current-buffer)))
+              ((window-parameter win 'bs-org-agenda--managed))
+              (qr (window-parameter win 'quit-restore))
+              ((memq (car-safe qr) '(window same)))
+              ((eq (nth 1 qr) 'window))
+              ((bs-org-agenda--window-owned-p win (current-buffer)))
+              ((not (window-full-height-p win)))
+              (action (default-value
+                       'bs-org-agenda-display-buffer-action))
+              ((consp action))
+              (alist (cdr action))
+              ((listp alist))
+              (height-fn (cdr-safe (assq 'window-height alist)))
+              ((functionp height-fn))
+              ((not (eq height-fn
+                        #'bs-org-agenda--window-height-wrapper))))
+    (let* ((preserve-size (cdr-safe (assq 'preserve-size alist)))
+           (saved-w (window-preserved-size win t))
+           (saved-h (window-preserved-size win nil))
+           (old-w (window-body-width win t))
+           (old-h (window-body-height win t))
+           (clear-w (and (numberp saved-w) (= saved-w old-w)))
+           (clear-h (and (numberp saved-h) (= saved-h old-h)))
+           (preserve-w (and (or (car-safe preserve-size) clear-w) t))
+           (preserve-h (and (or (cdr-safe preserve-size) clear-h) t)))
       (save-restriction
         (widen)
-        (fit-window-to-buffer
-         window max-lines bs-org-agenda-min-window-lines)))))
+        (unwind-protect
+            (progn
+              ;; Clear any stale entry from another buffer before
+              ;; `height-fn' can rewrite its buffer slot via
+              ;; `window-preserve-size', and clear active preserved
+              ;; width/height so vertical sizing can update (avoiding
+              ;; Emacs's `fit-window-to-buffer' bug where preserved
+              ;; width blocks vertical resizing).
+              (unless (eq (car-safe (window-parameter
+                                     win 'window-preserved-size))
+                          (current-buffer))
+                (set-window-parameter win 'window-preserved-size nil))
+              (when clear-w
+                (window-preserve-size win t nil))
+              (when clear-h
+                (window-preserve-size win nil nil))
+              (ignore-errors (funcall height-fn win)))
+          (when (and (window-live-p win)
+                     (eq (window-buffer win) (current-buffer))
+                     (or preserve-w preserve-h))
+            (unless (eq (car-safe (window-parameter
+                                   win 'window-preserved-size))
+                        (current-buffer))
+              (set-window-parameter win 'window-preserved-size nil))
+            ;; Leave untouched inactive preserved sizes alone when the
+            ;; corresponding axis did not change.
+            (when (and preserve-w
+                       (or (null (window-preserved-size win t))
+                           (/= (window-body-width win t) old-w)))
+              (window-preserve-size win t t))
+            (when (and preserve-h
+                       (or (null (window-preserved-size win nil))
+                           (/= (window-body-height win t) old-h)))
+              (window-preserve-size win nil t))))))))
 
 (defun bs-org-agenda--unfiltered-copy (str)
   "Return STR with `org-filtered' invisibility stripped for width.
@@ -2402,18 +2559,21 @@ without U+200B/U+200C sentinels keep native inline graphs."
           (save-excursion
             (org-super-agenda--hide-or-show-groups))))
       (bs-org-agenda--sync-habit-ribbon-visibility)
-      (when (and (window-live-p win)
-                 (eq (window-buffer win) (current-buffer))
-                 (eq (window-parameter win 'window-side) 'bottom))
-        (bs-org-agenda-fit-bottom-window win)))))
+      (dolist (w (get-buffer-window-list (current-buffer) 'nomini t))
+        (bs-org-agenda--apply-window-height w)))))
 
 ;;;###autoload
 (defun bs-org-agenda-setup ()
-  "Enable `bs-org-agenda' grid alignment hooks and advice.
-Add `bs-org-agenda-align-columns' to `org-agenda-finalize-hook' and
-install the supporting advice idempotently."
+  "Enable `bs-org-agenda' hooks, advice, and display rule.
+Add `bs-org-agenda-align-columns' to `org-agenda-finalize-hook',
+install the supporting advice, and sync the managed
+`display-buffer-alist' entry from
+`bs-org-agenda-display-buffer-action' idempotently."
   (interactive)
+  (setq bs-org-agenda--setup-done t)
   (bs-org-agenda--install-advices)
+  (bs-org-agenda--sync-display-buffer-alist
+   (default-value 'bs-org-agenda-display-buffer-action))
   (add-hook 'org-agenda-finalize-hook #'bs-org-agenda-align-columns))
 
 (defun bs-org-agenda--active-span ()
