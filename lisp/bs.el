@@ -38,6 +38,7 @@
 (require 'bs-khal)
 (require 'bs-contacts)
 (require 'bs-org-agenda)
+(require 'bs-org-babel)
 (require 'bs-picture)
 (require 'bs-project)
 (require 'bs-sort)
