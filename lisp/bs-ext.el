@@ -282,6 +282,9 @@ The BUFFER must be saved in a file."
   (defvar ctl-c-home-map (make-sparse-keymap)
     "Keymap for sub-commands of \\`C-c <home>'.")
 
+  (defvar ctl-c-m-map (make-sparse-keymap)
+    "Keymap for sub-commands of \\`C-c m'.")
+
   (defvar ctl-c-n-map (make-sparse-keymap)
     "Keymap for sub-commands of \\`C-c n'.")
 
@@ -319,6 +322,7 @@ The BUFFER must be saved in a file."
   (keymap-set ctl-c-map  "a"      ctl-c-a-map)
   (keymap-set ctl-c-map  "c"      ctl-c-c-map)
   (keymap-set ctl-c-map  "f"      ctl-c-f-map)
+  (keymap-set ctl-c-map  "m"      ctl-c-m-map)
   (keymap-set ctl-c-map  "n"      ctl-c-n-map)
   (keymap-set ctl-c-map  "p"      ctl-c-p-map)
   (keymap-set ctl-c-map  "r"      ctl-c-r-map)
