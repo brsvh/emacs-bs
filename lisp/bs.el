@@ -32,11 +32,12 @@
 
 (require 'bs-lib)
 (require 'bs-ext)
+(require 'bs-contacts)
+(require 'bs-denote)
 (require 'bs-edit-indirect)
 (require 'bs-hooks)
 (require 'bs-htmlize)
 (require 'bs-khal)
-(require 'bs-contacts)
 (require 'bs-org-agenda)
 (require 'bs-org-babel)
 (require 'bs-picture)
